@@ -1,4 +1,7 @@
 import os
+from env_loader import load_env_file
+load_env_file()
+
 import time
 import json
 import difflib

@@ -4,6 +4,9 @@ unified_engine.py — Single Pipeline: Calibrated Classifier (Tier 1) + Blind Po
 """
 
 import os
+from env_loader import load_env_file
+load_env_file()
+
 import json
 import warnings
 from pathlib import Path

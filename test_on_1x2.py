@@ -1,4 +1,7 @@
 import os
+from env_loader import load_env_file
+load_env_file()
+
 import time
 import json
 import difflib
@@ -347,9 +350,9 @@ def run_live_pipeline():
 
     # Setup LLM & Search
     llm_engine, search_engine = None, None
-    if USE_LLM and GROQ_API_KEY and GROQ_API_KEY != "your_groq_api_key_here":
-        print(f"🤖 Initializing Groq Agent ({LLM_MODEL})...")
-        llm_engine = ChatGroq(temperature=LLM_TEMPERATURE, model_name=LLM_MODEL, api_key=GROQ_API_KEY)
+    if USE_LLM and GROQ_API_KEY:
+        print(f"🤖 Initializing Groq Agent ({LLM_MODEL})...")
+        llm_engine = ChatGroq(temperature=LLM_TEMPERATURE, model_name=LLM_MODEL, api_key=GROQ_API_KEY)
         search_engine = DuckDuckGoSearchRun()
 
     live_df = pd.read_csv(LIVE_ODDS_FILE)

@@ -60,7 +60,7 @@ TEST_END = 2026
 ROLLING_WINDOW = None
 
 USE_LLM = False
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "gsk_your_key_here")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
 LLM_MODEL = "qwen/qwen3.8-27b"
 LLM_TEMPERATURE = 0.0
 

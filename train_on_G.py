@@ -7,6 +7,9 @@ to search the web for breaking team news and either CONFIRM or ABORT.
 """
 
 import os
+from env_loader import load_env_file
+load_env_file()
+
 import sys
 import warnings
 import time

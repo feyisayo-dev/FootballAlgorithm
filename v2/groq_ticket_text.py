@@ -11,6 +11,9 @@ Flow:
 """
 
 import os
+from env_loader import load_env_file
+load_env_file()
+
 import re
 import json
 import time

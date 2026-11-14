@@ -1,5 +1,8 @@
 import asyncio
 import os
+from env_loader import load_env_file
+load_env_file()
+
 import json
 import warnings
 import logging
