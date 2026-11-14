@@ -1,0 +1,48 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local data / generated artifacts
+*.csv
+*.json
+*.parquet
+*.pq
+*.pkl
+*.pickle
+*.db
+*.sqlite
+
+# Model / training outputs
+*.txt
+*.bin
+*.onnx
+*.joblib
+
+# Runtime / logs
+*.log
+.env
+.env.*
+
+# Local app data folders
+soccer_data/
+leagues_data/
+frontend_data/
+pipeline_state/
+backup/
+telemetry-dashboard/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+
+# Optional: any data directories you want kept local
+# data/
+# datasets/
+# training_data/
