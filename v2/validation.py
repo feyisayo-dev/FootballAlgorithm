@@ -19,7 +19,7 @@ Public API
 import json
 import warnings
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -266,6 +266,7 @@ def generate_outer_predictions(df: pd.DataFrame, features_xg: List[str], feature
         g_h, g_a = float(train["gh"].mean()), float(train["ga"].mean())
 
         t = test[_META_COLS].copy().reset_index(drop=True)
+        t["div"] = t["div"].fillna("UNK").astype(str)    # a missing division would break sorting in the reports
         t["pred_gh"], t["pred_ga"] = mh.astype(float), ma.astype(float)
         t["prob_H"], t["prob_D"], t["prob_A"] = (p1x2[:, k].astype(float) for k in range(3))
         t["prob_over25"] = pou[:, 1].astype(float)
@@ -369,13 +370,14 @@ def evaluate_forecasts(df: pd.DataFrame) -> dict:
 def generate_reports(preds: pd.DataFrame, out_dir: str, label: str = "outer"):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    preds = preds.assign(div=preds["div"].fillna("UNK").astype(str))
     folds = sorted(preds["fold"].unique())
 
     goal_rows, outcome_rows = [], []
     for f in folds + ["ALL"]:
         sub = preds if f == "ALL" else preds[preds["fold"] == f]
         m = evaluate_forecasts(sub)
-        mkt_p, mkt_o = market_probs(sub)
+        mkt_p, _ = market_probs(sub)
         y = sub["y"].to_numpy(int)
         mkt = {"mkt_log_loss": float(per_match_log_loss(mkt_p, y).mean()),
                "mkt_brier": float(np.mean(np.sum((mkt_p - np.eye(3)[y]) ** 2, axis=1))),
@@ -406,7 +408,7 @@ def generate_reports(preds: pd.DataFrame, out_dir: str, label: str = "outer"):
     pd.DataFrame(rows).to_csv(out / f"report_by_season_{label}.csv", index=False)
 
     rows = []
-    for d in sorted(preds["div"].dropna().unique(), key=str):
+    for d in sorted(preds["div"].unique()):
         sub = preds[preds["div"] == d]
         if len(sub) >= 50:
             m = evaluate_forecasts(sub)
@@ -543,7 +545,7 @@ def _print_leaderboard(s: pd.DataFrame, params: pd.DataFrame):
     print(line)
 
     g = s.set_index("method")
-    clf, mkt = g.loc["lgb_classifier"], g.loc["market"]
+    clf = g.loc["lgb_classifier"]
     d, se = clf["ll_minus_market"], clf["ll_minus_market_se"]
     verdict = ("BEATS the market" if d + 1.96 * se < 0 else
                "WORSE than the market" if d - 1.96 * se > 0 else "statistically indistinguishable from the market")

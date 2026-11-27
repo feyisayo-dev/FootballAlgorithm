@@ -1,18 +1,12 @@
-import os
-from env_loader import load_env_file
-load_env_file()
-
 import json
+import os
 import time
-import pandas as pd
-from langchain_groq import ChatGroq
 
-ELO_PATH = "./frontend_data/latest_team_elo.json"
-LIVE_CSV_PATH = "live_sportybet_odds.csv"
-CACHE_PATH = "team_mapping_cache.json"
-    
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
-LLM_MODEL = "qwen/qwen3.8-27b"
+import pandas as pd
+
+from llm import ask_json, available as llm_available
+from settings import ELO_PATH, LIVE_CSV_PATH, TEAM_MAP_CACHE_PATH
+
 
 def map_live_to_elo():
     if not os.path.exists(ELO_PATH) or not os.path.exists(LIVE_CSV_PATH):
@@ -25,23 +19,27 @@ def map_live_to_elo():
     scraped_teams = sorted(set(live_df["home"].dropna().astype(str)) | set(live_df["away"].dropna().astype(str)))
 
     cache = {}
-    if os.path.exists(CACHE_PATH):
+    if os.path.exists(TEAM_MAP_CACHE_PATH):
         try:
-            with open(CACHE_PATH, "r") as f:
+            with open(TEAM_MAP_CACHE_PATH, "r") as f:
                 cache = json.load(f)
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             pass
+
+    # The Elo list was rebuilt after these answers were cached: teams that had no match then may have one now.
+    if cache and os.path.getmtime(ELO_PATH) > os.path.getmtime(TEAM_MAP_CACHE_PATH):
+        retry = [t for t, v in cache.items() if v is None]
+        if retry:
+            print(f"Elo list is newer than the team cache: retrying {len(retry)} team(s) that had no match before.")
+        cache = {t: v for t, v in cache.items() if v is not None}
 
     unmapped = [t for t in scraped_teams if t not in cache and t not in elo_teams]
     print(f"Found {len(scraped_teams)} live teams. {len(unmapped)} require LLM alignment.")
 
-    if not unmapped or not GROQ_API_KEY:
+    if not unmapped or not llm_available():
         return
 
-    # ⚠️ CRITICAL FIX: Explicitly cap max_tokens to 800 so Groq doesn't reject the request
-    llm = ChatGroq(model_name=LLM_MODEL, temperature=0.0, max_tokens=800, api_key=GROQ_API_KEY)
-
-    chunk_size = 40  # Reduced to guarantee the JSON output stays well under 800 tokens
+    chunk_size = 40  # keeps the JSON answer well under the 800-token cap below
     total_mapped = 0
 
     for i in range(0, len(unmapped), chunk_size):
@@ -61,12 +59,10 @@ Scraped Teams:
 Return ONLY a JSON object: {{"scraped_name": "valid_name" or null}}. No explanations.
 """
         try:
-            response = llm.invoke(prompt).content
-            clean_json = response.replace("```json", "").replace("```", "").strip()
-            new_mappings = json.loads(clean_json)
+            new_mappings = ask_json(prompt, max_tokens=800)   # explicit cap: Groq rejects oversized requests
 
             cache.update(new_mappings)
-            with open(CACHE_PATH, "w") as f:
+            with open(TEAM_MAP_CACHE_PATH, "w") as f:
                 json.dump(cache, f, indent=4)
 
             total_mapped += len(new_mappings)

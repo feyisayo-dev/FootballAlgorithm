@@ -20,12 +20,16 @@ import glob
 import importlib
 import json
 import os
-import sys
 import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List
+
+# Always run from this file's folder: settings.py resolves ./leagues_data, ../soccer_data, ./frontend_data ...
+# relative to the working directory at import time, so the chdir has to happen first.
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+from settings import DATA_DIR  # noqa: E402
 
 STATE = Path("./pipeline_state")
 FEATURED = STATE / "featured.joblib"
@@ -78,11 +82,34 @@ def _outer(P):
 # stage implementations
 # ──────────────────────────────────────────────────────────────────────────── #
 
+def coverage_table(feats, V):
+    """Per season: all rows, played, played with 1X2 odds, played with O/U odds, usable (both)."""
+    import pandas as pd
+
+    def priced(cols):
+        return feats[cols].apply(pd.to_numeric, errors="coerce").gt(1.0).all(axis=1)
+
+    played = feats["played"].astype(bool)
+    t = pd.DataFrame({
+        "season": feats["season"], "rows": 1, "played": played.astype(int),
+        "x12": (played & priced(["odds_H", "odds_D", "odds_A"])).astype(int),
+        "ou": (played & priced(["ou_over", "ou_under"])).astype(int),
+        "usable": (played & V.valid_odds_mask(feats)).astype(int),
+    })
+    return t.groupby("season").sum()
+
+
 def stage_features(args):
     P = _P()
     import joblib
+    for need in ("teams.parquet", "fixtures.parquet"):
+        if not (Path(P.PQ_DIR) / need).exists():
+            raise SystemExit(
+                f"\n⛔ {Path(P.PQ_DIR) / need} not found (resolved to {(Path(P.PQ_DIR) / need).resolve()}).\n"
+                f"   The tactical features need the soccer_data parquet layer; without it stage 1 crashes later.\n"
+                f"   Fix PQ_DIR / DATA_DIR in parquet.py, or move the folders. Working dir is {Path.cwd()}.")
     STATE.mkdir(exist_ok=True, parents=True)
-    raw = P.load_all_csvs(P.DATA_DIR)
+    raw = P.load_all_csvs(DATA_DIR)
     elo_df, final_ratings = P.build_elo_with_streaks(raw)
     feats = P.assemble_features(raw, elo_df)
     feats = feats.merge(P.build_contextual_features(raw, elo_df), on="match_id", how="left")
@@ -92,16 +119,21 @@ def stage_features(args):
     joblib.dump(feats, FEATURED, compress=3)
     joblib.dump(final_ratings, RATINGS)
 
-    V = _V()
-    ok = feats[V.valid_odds_mask(feats) & feats["played"]]
-    cov = ok.groupby("season").size()
-    print("\nplayed matches with valid odds, by season:")
-    for s, n in cov.items():
+    cov = coverage_table(feats, _V())
+    print("\nmatches per season (usable = played AND 1X2 odds AND over/under odds):")
+    print(f"  {'season':<8}{'rows':>8}{'played':>8}{'1X2 odds':>10}{'O/U odds':>10}{'usable':>8}")
+    for s, r in cov.iterrows():
         tag = " <- outer test" if s in P.OUTER_TEST_SEASONS else (" <- inner val" if s in P.INNER_VAL_SEASONS else "")
-        print(f"  {int(s)}: {n:>6,}{tag}")
-    missing = [s for s in P.OUTER_TEST_SEASONS if s not in cov.index]
+        print(f"  {int(s):<8}{int(r['rows']):>8,}{int(r['played']):>8,}{int(r['x12']):>10,}{int(r['ou']):>10,}{int(r['usable']):>8,}{tag}")
+    for s, r in cov.iterrows():
+        if r["played"] >= 200 and r["usable"] < 0.5 * r["played"]:
+            why = [w for w, bad in (("1X2 odds missing", r["x12"] < 0.5 * r["played"]),
+                                    ("over/under odds missing", r["ou"] < 0.5 * r["played"])) if bad]
+            print(f"  ⚠️  {int(s)}: only {int(r['usable']):,} of {int(r['played']):,} played matches are usable "
+                  f"({' and '.join(why) or 'check dates / team names'}).  Run: python run.py v3 run diagnose_loader.py")
+    missing = [s for s in P.OUTER_TEST_SEASONS if s not in cov.index or cov.loc[s, "usable"] == 0]
     if missing:
-        print(f"\n⚠️  OUTER_TEST_SEASONS {missing} have NO usable matches. Add the data or edit "
+        print(f"\n⚠️  OUTER_TEST_SEASONS {missing} have NO usable matches. Fix the data (see above) or edit "
               f"OUTER_TEST_SEASONS in parquet.py before running stage 5.")
 
 
@@ -230,8 +262,7 @@ class Stage:
 
 
 def _csvs():
-    P = _P()
-    return [Path(p) for p in glob.glob(os.path.join(P.DATA_DIR, "**", "*.csv"), recursive=True)]
+    return [Path(p) for p in glob.glob(os.path.join(DATA_DIR, "**", "*.csv"), recursive=True)]
 
 
 def build_stages() -> List[Stage]:
@@ -239,9 +270,8 @@ def build_stages() -> List[Stage]:
     out = Path(P.OUTPUT_DIR)
     return [
         Stage(1, "features", "Load CSVs, build Elo/form/context/parquet features (cached)",
-              f"{P.DATA_DIR}/**/*.csv (HomeTeam, AwayTeam, Date, goals, odds) and {P.PQ_DIR}/teams.parquet + fixtures.parquet",
-              lambda: _csvs() + ([Path(P.PQ_DIR) / "teams.parquet", Path(P.PQ_DIR) / "fixtures.parquet"]
-                                 if Path(P.PQ_DIR).exists() else []),
+              f"{DATA_DIR}/**/*.csv (HomeTeam, AwayTeam, Date, goals, odds) and {P.PQ_DIR}/teams.parquet + fixtures.parquet",
+              lambda: _csvs() + [Path(P.PQ_DIR) / "teams.parquet", Path(P.PQ_DIR) / "fixtures.parquet"],
               lambda: [FEATURED, RATINGS], stage_features, "5-30"),
         Stage(2, "sweep", f"Toggle sweep on INNER VAL seasons {P.INNER_VAL_SEASONS} only -> best_toggles.json",
               "stage 1 output", lambda: [FEATURED, RATINGS],
@@ -294,7 +324,7 @@ ICON = {"DONE": "✅", "READY": "▶️ ", "BLOCKED": "⛔", "STALE": "⚠️ "}
 def cmd_status(_args):
     P = _P()
     print(f"\nINNER_VAL={P.INNER_VAL_SEASONS}  OUTER_TEST={P.OUTER_TEST_SEASONS}  "
-          f"DATA_DIR={P.DATA_DIR}  PQ_DIR={P.PQ_DIR}  OUTPUT_DIR={P.OUTPUT_DIR}\n")
+          f"DATA_DIR={DATA_DIR}  PQ_DIR={P.PQ_DIR}  OUTPUT_DIR={P.OUTPUT_DIR}\n")
     for st in build_stages():
         s, why = stage_status(st)
         print(f"{ICON[s]} [{st.key}] {st.name:<14} {s:<8} ~{st.minutes} min")
@@ -320,7 +350,7 @@ def cmd_check(_args):
             print(f"  ⛔ {mod:<9} missing -> pip install {'scikit-learn' if mod == 'sklearn' else mod}{opt}")
     P = _P()
     csvs = _csvs()
-    print(f"\n{P.DATA_DIR}: {len(csvs)} CSV files {'✅' if csvs else '⛔'}")
+    print(f"\n{DATA_DIR}: {len(csvs)} CSV files {'✅' if csvs else '⛔'}")
     pq = Path(P.PQ_DIR)
     for need in ("teams.parquet", "fixtures.parquet"):
         print(f"{P.PQ_DIR}/{need}: {'✅' if (pq / need).exists() else '⛔ missing'}")

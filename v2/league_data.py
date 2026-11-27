@@ -1,12 +1,15 @@
 import os
+import sys
 import time
 import datetime
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 
+from settings import DATA_DIR        # importing settings puts shared/ on sys.path
+import sporty_data as S
+
 BASE_URL = "https://www.football-data.co.uk/"
-OUTPUT_DIR = "./leagues_data"
 
 # The specific division codes dragging down the algorithm's ROI
 TOXIC_LEAGUES = ["_F2.csv", "_SP2.csv", "_I2.csv", "_G1.csv"]
@@ -24,12 +27,19 @@ LEAGUE_FOLDERS = {
 }
 
 def _current_season_code() -> str:
-    """Same season convention engine.py already uses: July+ = new season starts."""
+    """football-data.co.uk season code: July or later starts the new season."""
     today = datetime.date.today()
     start_year = today.year if today.month >= 7 else today.year - 1
     return f"{str(start_year)[2:]}{str(start_year + 1)[2:]}"
 
-def download_csvs():
+def download_csvs(force: bool = False, min_interval_h: float = S.LEAGUE_REFRESH_HOURS):
+    # The CSVs live in shared/leagues_data, so one refresh per day serves every version.
+    status = S.leagues_status(DATA_DIR, min_interval_h)
+    if status["fresh"] and not force:
+        print(f"↩️  Shared league CSVs are fresh ({status['reason']}): {DATA_DIR}")
+        return
+    print(f"🌐 Refreshing shared league CSVs: {status['reason']} -> {DATA_DIR}")
+
     session = requests.Session()
     session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
 
@@ -40,7 +50,7 @@ def download_csvs():
 
     for page, folder_name in LEAGUE_FOLDERS.items():
         page_url = urljoin(BASE_URL, page)
-        folder_path = os.path.join(OUTPUT_DIR, folder_name)
+        folder_path = os.path.join(DATA_DIR, folder_name)
         os.makedirs(folder_path, exist_ok=True)
 
         print(f"\n📂 Scanning {folder_name} -> {page_url}")
@@ -104,6 +114,12 @@ def download_csvs():
     print(f"\n🏁 Scrape Complete! {total_downloaded} new historical files, "
           f"{total_refreshed} current-season files refreshed.")
     print(f"🛡️ Blocked {total_skipped_toxic} toxic league files from polluting the dataset.")
+    # Only stamp the shared folder if something actually arrived, so a network failure does
+    # not make the data look fresh for the next 20 hours.
+    if total_downloaded + total_refreshed > 0:
+        S.mark_leagues_refreshed(DATA_DIR)
+    else:
+        print("⚠️  nothing was downloaded - leaving the shared refresh stamp alone")
 
 if __name__ == "__main__":
-    download_csvs()
+    download_csvs(force="--force" in sys.argv)

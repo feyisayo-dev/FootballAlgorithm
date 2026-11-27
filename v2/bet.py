@@ -1,12 +1,8 @@
-import os
-from env_loader import load_env_file
-load_env_file()
-
 import json
+import os
 import itertools
 import warnings
 import logging
-import time
 from pathlib import Path
 
 import joblib
@@ -19,34 +15,25 @@ from scipy.stats import poisson
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 logging.getLogger("langchain_core").setLevel(logging.ERROR)
 
-from langchain_groq import ChatGroq
 from langchain_community.tools import DuckDuckGoSearchRun
 
 warnings.filterwarnings("ignore")
 
+from llm import ask_json, available as llm_available
 from parquet import (
-    DATA_DIR, PQ_DIR, OUTPUT_DIR,
     load_all_csvs, build_elo_with_streaks, assemble_features,
     build_contextual_features, compute_league_entropy_features,
     attach_parquet_layer, build_advanced_tactical_features,
-    XG_THRESH, CLF_THRESH,
-    load_best_toggles # <--- Import the toggle loader from parquet.py
+    XG_THRESH, CLF_THRESH, load_best_toggles,
+)
+from settings import (
+    DATA_DIR, PQ_DIR, OUTPUT_DIR, LIVE_CSV_PATH, TEAM_MAP_CACHE_PATH, ELO_PATH,
 )
 
-LIVE_CSV_PATH = "live_sportybet_odds.csv"
-OUTPUT_JSON_PATH = Path(OUTPUT_DIR) / "live_flex_candidates.json"
-GHOST_JSON_PATH = Path(OUTPUT_DIR) / "ghost_analysis.json"
 ACCA_JSON_PATH = Path(OUTPUT_DIR) / "live_acca_tickets.json"
-ELO_PATH = Path(OUTPUT_DIR) / "latest_team_elo.json"
 
-# ── DEEP DIVE ANALYSIS PATHS ──
-FULL_ACCA_DIR = Path(OUTPUT_DIR) / "full_acca_analysis"
-FULL_ACCA_DIR.mkdir(parents=True, exist_ok=True)
-DEEP_DIVE_JSON = FULL_ACCA_DIR / "all_matches_deep_dive.json"
-DEEP_DIVE_CSV = FULL_ACCA_DIR / "all_matches_summary.csv"
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
-LLM_MODEL = "qwen/qwen3.8-27b"
+if not llm_available():
+    print("⚠️  GROQ_API_KEY is not set (.env or environment): LLM injury check and acca audit will be SKIPPED.")
 
 # ============================================================================ #
 # 🎛️ MASTER TOGGLES
@@ -66,8 +53,6 @@ MAX_ACCA_LEGS_CONSIDERED = 20
 # ── LLM RATE/TOKEN LIMIT CONTROLS ──
 LLM_CACHE_PATH = "llm_audit_cache.json"
 LLM_BATCH_SIZE = 5
-LLM_MAX_RETRIES = 4
-LLM_RETRY_BASE_DELAY = 2.0
 
 # ---------------------------------------------------------------------------- #
 # 0. JOINT POISSON GRID
@@ -122,7 +107,7 @@ def flag_live_by_known_elo(live_df: pd.DataFrame) -> pd.DataFrame:
 
 def prep_live_data(filepath: str) -> pd.DataFrame:
     if not os.path.exists(filepath):
-        raise FileNotFoundError(f"Live file not found.")
+        raise FileNotFoundError("Live file not found.")
 
     live = pd.read_csv(filepath, encoding="latin-1", on_bad_lines="skip")
     live.columns = [c.strip().strip("\ufeff") for c in live.columns]
@@ -136,7 +121,7 @@ def prep_live_data(filepath: str) -> pd.DataFrame:
     live = live.rename(columns=rename_map)
 
     cache = {}
-    cache_path = "team_mapping_cache.json"
+    cache_path = TEAM_MAP_CACHE_PATH
     if os.path.exists(cache_path):
         with open(cache_path, "r") as f:
             cache = json.load(f)
@@ -159,6 +144,31 @@ def prep_live_data(filepath: str) -> pd.DataFrame:
 
     return live
 
+# ---------------------------------------------------------------------------- #
+# 1b. DEEP-DIVE EXPORT (why each market passed or failed, for every match)
+# ---------------------------------------------------------------------------- #
+DEEP_DIVE_DIR = Path(OUTPUT_DIR) / "full_acca_analysis"
+DEEP_DIVE_JSON = DEEP_DIVE_DIR / "all_matches_deep_dive.json"
+DEEP_DIVE_CSV = DEEP_DIVE_DIR / "all_matches_summary.csv"
+
+def _jsonable(x):
+    """numpy -> python, NaN/inf -> None (strict JSON, so the dashboard's JSON.parse accepts it)."""
+    if isinstance(x, dict): return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)): return [_jsonable(v) for v in x]
+    if hasattr(x, "item"): x = x.item()
+    if isinstance(x, float) and not np.isfinite(x): return None
+    return x
+
+def save_deep_dive(records: list) -> None:
+    """Write every match's market-by-market verdict to frontend_data/full_acca_analysis/."""
+    DEEP_DIVE_DIR.mkdir(parents=True, exist_ok=True)
+    clean = _jsonable(records)
+    with open(DEEP_DIVE_JSON, "w", encoding="utf-8") as f:
+        json.dump(clean, f, indent=2, ensure_ascii=False)
+    rows = [{"Match": r["Match"], "League": r["League"], "Is_Verified": r["Is_Verified"], "Market": market, **ev}
+            for r in clean for market, ev in r["Market_Evaluations"].items()]
+    pd.DataFrame(rows).to_csv(DEEP_DIVE_CSV, index=False)
+
 def load_llm_cache() -> dict:
     if os.path.exists(LLM_CACHE_PATH):
         try:
@@ -172,36 +182,21 @@ def save_llm_cache(cache: dict) -> None:
 def _llm_cache_key(home: str, away: str, date) -> str:
     return f"{home}|{away}|{pd.Timestamp(date).date()}"
 
-def _invoke_llm_with_retry(llm, prompt: str):
-    for attempt in range(LLM_MAX_RETRIES):
-        try:
-            return llm.invoke(prompt)
-        except Exception as e:
-            msg = str(e).lower()
-            if ("rate limit" in msg or "429" in msg or "too many requests" in msg) and attempt < LLM_MAX_RETRIES - 1:
-                delay = LLM_RETRY_BASE_DELAY * (2 ** attempt)
-                print(f"⏳ Rate limited, retrying in {delay:.0f}s...", end=" ", flush=True)
-                time.sleep(delay)
-                continue
-            raise
-
 def enrich_live_data_with_groq(live_df: pd.DataFrame) -> pd.DataFrame:
-    if not USE_LLM_PREMATCH_INJURY or not GROQ_API_KEY: return live_df
+    if not USE_LLM_PREMATCH_INJURY or not llm_available(): return live_df
     # (Pre-match logic kept exactly the same)
-    total_matches = len(live_df)
     verified_mask = live_df['elo_verified'] if 'elo_verified' in live_df.columns else pd.Series(True, index=live_df.index)
     auditable_idx = live_df.index[verified_mask].tolist()
     
     if not auditable_idx: return live_df
-    print(f"\n🤖 Engaging Groq LLM for Pre-Match Injury Audit...")
+    print("\n🤖 Engaging Groq LLM for Pre-Match Injury Audit...")
     
     cache = load_llm_cache()
-    llm = ChatGroq(model=LLM_MODEL, temperature=0.0, api_key=GROQ_API_KEY)
     search_tool = DuckDuckGoSearchRun()
     vetoed_indices, cache_dirty = [], False
     batches = [auditable_idx[i:i + LLM_BATCH_SIZE] for i in range(0, len(auditable_idx), LLM_BATCH_SIZE)]
 
-    for batch_num, batch_idx in enumerate(batches, 1):
+    for batch_idx in batches:
         entries = [(idx, live_df.loc[idx, 'HomeTeam'], live_df.loc[idx, 'AwayTeam'], _llm_cache_key(live_df.loc[idx, 'HomeTeam'], live_df.loc[idx, 'AwayTeam'], live_df.loc[idx, 'date'])) for idx in batch_idx]
         misses = [e for e in entries if e[3] not in cache]
         if misses:
@@ -213,9 +208,7 @@ def enrich_live_data_with_groq(live_df: pd.DataFrame) -> pd.DataFrame:
             for n, (idx, home, away, key) in enumerate(misses, 1):
                 prompt_lines.append(f"Match {n}: {home} vs {away} (default league code: {live_df.loc[idx, 'div']})\nContext: {contexts[idx]}\n")
             try:
-                response = _invoke_llm_with_retry(llm, "\n".join(prompt_lines))
-                content = response.content.strip().replace("```json", "").replace("```", "")
-                results = json.loads(content)
+                results = ask_json("\n".join(prompt_lines))
                 if isinstance(results, list) and len(results) == len(misses):
                     for (idx, home, away, key), data in zip(misses, results):
                         cache[key] = data; cache_dirty = True
@@ -254,7 +247,6 @@ def apply_ou_calibration(raw_preds: np.ndarray, calibrator) -> np.ndarray:
 # 3. LIVE PIPELINE EXECUTION
 # ---------------------------------------------------------------------------- #
 def run_live_parquet_bot():
-    global_start_time = time.time()
     print("\n==================================================================")
     print(" 🚀 INITIALIZING LIVE PARQUET SNIPER BOT")
     print("==================================================================")
@@ -393,8 +385,10 @@ def run_live_parquet_bot():
                 candidates.append({"Match": match_str, "League": row["div"], "Pick": pick, "Tier": tier, "Odds": odds, "Prob": prob, "Edge": edge, "Verified": is_verified, "Raw_Odds_H": o_h, "Raw_Odds_D": o_d, "Raw_Odds_A": o_a})
         deep_dive_records.append(match_analysis)
 
+    save_deep_dive(deep_dive_records)
+
     ticket = pd.DataFrame(candidates)
-    if ticket.empty: return print(f"\n🛑 Pipeline Finished. No matches passed the filters today.")
+    if ticket.empty: return print("\n🛑 Pipeline Finished. No matches passed the filters today.")
 
     ticket = ticket.sort_values(by="Edge", ascending=False).drop_duplicates(subset=["Match", "Pick", "Tier"])
     acca_legs = [c for c in candidates if c["Verified"] is True and c["Tier"] == "xG" and c["Prob"] >= ACCA_LEG_MIN_PROB and c["Edge"] >= ACCA_LEG_MIN_EDGE and c["Odds"] <= ACCA_LEG_MAX_ODDS]
@@ -423,10 +417,8 @@ def run_live_parquet_bot():
     # ────────────────────────────────────────────────────────────────────────
     # 🌟 FIXED: LLM POST-ACCA AUDIT LAYER (WITH CHAIN-OF-THOUGHT)
     # ────────────────────────────────────────────────────────────────────────
-    if USE_LLM_POST_ACCA_AUDIT and top_accas and GROQ_API_KEY:
+    if USE_LLM_POST_ACCA_AUDIT and top_accas and llm_available():
         print("\n🔍 Executing Final LLM Audit on Finalized Accumulator Tickets...")
-        llm = ChatGroq(model=LLM_MODEL, temperature=0.0, api_key=GROQ_API_KEY)
-        
         audit_records = []
         for i, acca in enumerate(top_accas, 1):
             audit_records.append(f"Ticket {i}: {acca['size']} legs.")
@@ -465,9 +457,7 @@ def run_live_parquet_bot():
         )
         
         try:
-            response = _invoke_llm_with_retry(llm, prompt)
-            content = response.content.strip().replace("```json", "").replace("```", "")
-            llm_audit_results = json.loads(content)
+            llm_audit_results = ask_json(prompt)
             
             for i, acca in enumerate(top_accas, 1):
                 ticket_key = f"ticket_{i}"

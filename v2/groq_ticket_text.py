@@ -10,48 +10,25 @@ Flow:
   4. Groq LLM turns the verified tickets into a fun WhatsApp message.
 """
 
-import os
-from env_loader import load_env_file
-load_env_file()
-
-import re
 import json
 import time
 from math import prod
 from pathlib import Path
 
-import requests
+from leagues import DIV_TO_LEAGUE
+from llm import chat, parse_json
+from settings import LLM_MODEL, OUTPUT_DIR
 
 # ============================================================================ #
 # 🎛️ CONFIGURATION
 # ============================================================================ #
-INPUT_JSON_PATH = Path("frontend_data/live_acca_tickets.json")
-OUTPUT_TXT_PATH = Path("frontend_data/whatsapp_tickets.txt")
-
-# SECURITY: never hardcode keys. Export GROQ_API_KEY in your shell or .env file.
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
-LLM_MODEL = "qwen/qwen3.8-27b"
-
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+INPUT_JSON_PATH = Path(OUTPUT_DIR) / "live_acca_tickets.json"
+OUTPUT_TXT_PATH = Path(OUTPUT_DIR) / "whatsapp_tickets.txt"
 
 # Audit verdicts that count as approved. 
 ALLOWED_AUDIT = {"bam", "keep", "risky"}
 
 MAX_BUILD_ATTEMPTS = 3
-HTTP_RETRIES = 3
-
-LEAGUE_TO_DIV = {
-    "england premier league": "E0", "england championship": "E1",
-    "england league 1": "E2", "england league 2": "E3",
-    "spain laliga": "SP1", "spain laliga 2": "SP2",
-    "italy serie a": "I1", "italy serie b": "I2",
-    "germany bundesliga": "D1", "germany 2. bundesliga": "D2",
-    "france ligue 1": "F1", "france ligue 2": "F2",
-    "netherlands eredivisie": "N1", "belgium pro league": "B1",
-    "portugal liga portugal": "P1", "turkiye super lig": "T1",
-    "scotland premiership": "SC0", "norway eliteserien": "NOR",
-}
-DIV_TO_LEAGUE = {v: k.title() for k, v in LEAGUE_TO_DIV.items()}
 
 PICK_LABEL = {
     "HOME": "Home Win (1)", "AWAY": "Away Win (2)",
@@ -125,32 +102,6 @@ def format_percent(value) -> str:
         return f"{float(value) * 100:.0f}%"
     except (TypeError, ValueError):
         return "N/A"
-
-
-def groq_chat(messages: list, temperature: float = 0.2) -> str:
-    """Single Groq chat call with simple 429 backoff. Strips Qwen <think> blocks."""
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY is not set")
-
-    for attempt in range(HTTP_RETRIES):
-        resp = requests.post(
-            GROQ_URL,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-            json={"model": LLM_MODEL, "messages": messages, "temperature": temperature},
-            timeout=90,
-        )
-        if resp.status_code == 429 and attempt < HTTP_RETRIES - 1:
-            time.sleep(2 * (2 ** attempt))
-            continue
-        resp.raise_for_status()
-        text = resp.json()["choices"][0]["message"]["content"]
-        return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    raise RuntimeError("Groq request failed after retries")
-
-
-def extract_json_object(text: str) -> dict:
-    text = text.replace("```json", "").replace("```", "").strip()
-    return json.loads(text[text.find("{"): text.rfind("}") + 1])
 
 
 def load_approved_legs(acca_data: list) -> list:
@@ -283,9 +234,9 @@ def build_tickets_with_llm(legs: list) -> list:
     ]
     tickets = []
     for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
-        reply = groq_chat(messages, temperature=0.0)
+        reply = chat(messages, temperature=0.0)
         try:
-            tickets, problems = validate_tickets(extract_json_object(reply), legs_by_id)
+            tickets, problems = validate_tickets(parse_json(reply), legs_by_id)
         except Exception as e:
             tickets, problems = [], [f"Your reply was not valid JSON ({e})."]
 
@@ -348,7 +299,7 @@ def write_whatsapp_message(tickets: list) -> str:
         "- End with one short line: no bet is guaranteed, bet responsibly.\n\n"
         f"DATA:\n{json.dumps(payload, indent=2, ensure_ascii=False)}"
     )
-    return groq_chat([
+    return chat([
         {"role": "system", "content": "You write clean, fun plain-English sports messages for friends."},
         {"role": "user", "content": prompt},
     ], temperature=0.4)

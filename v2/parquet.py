@@ -1,15 +1,10 @@
-import os
-from env_loader import load_env_file
-load_env_file()
-
 import json
+import os
 import time
-import threading
 import itertools
 import traceback
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -17,9 +12,10 @@ import numpy as np
 import pandas as pd
 from scipy.stats import poisson
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split
 import lightgbm as lgb
 import joblib
+
+from settings import OUTPUT_DIR, PQ_DIR
 
 warnings.filterwarnings("ignore")
 
@@ -48,23 +44,6 @@ def _plain_pbar(iterable, desc, total):
             print(f"   {desc}: {pct}({n:,}/{total:,}) {time.time() - t0:.0f}s" if total
                   else f"   {desc}: {n:,} done {time.time() - t0:.0f}s", flush=True)
 
-@contextmanager
-def _step(name: str, heartbeat: int = 20):
-    t0 = time.time()
-    print(f"▶ {name} ...", flush=True)
-    stop = threading.Event()
-    def _beat():
-        while not stop.wait(heartbeat):
-            print(f"   ⏳ {name} — still working, {time.time() - t0:.0f}s elapsed", flush=True)
-    th = threading.Thread(target=_beat, daemon=True)
-    th.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        th.join(timeout=1)
-    print(f"✓ {name} done in {time.time() - t0:.1f}s", flush=True)
-
 def _lgb_progress(label: str, every: int = 100, quiet: bool = False):
     def _cb(env):
         if quiet:
@@ -86,9 +65,6 @@ def _with_lgb_threads(params: dict) -> dict:
 # CONFIG
 # ──────────────────────────────────────────────────────────────────────────── #
 
-DATA_DIR = "../leagues_data"
-PQ_DIR = "../soccer_data"
-OUTPUT_DIR = "./frontend_data"
 
 USE_H2H = False
 
@@ -112,9 +88,7 @@ INNER_VAL_SEASONS  = [2021, 2022]
 OUTER_TEST_SEASONS = [2023, 2024, 2025]   # untouched until the final report
 
 # ── Toggle-sweep config ──
-RUN_TOGGLE_SWEEP = True          # set False to skip sweep and use defaults
 SWEEP_FAST = True                # fast approximate training during sweep
-SWEEP_SEASONS = INNER_VAL_SEASONS  # never None: the sweep must not see the outer test seasons
 SWEEP_MIN_BETS = 10              # combos with fewer bets fall back to baseline
 SWEEP_FINALIZE_TOP_N = 2         # re-run top-N in full mode to confirm
 SWEEP_WORKERS = None             # None = auto (min(n_combos, cpu_count)); 1 = sequential
@@ -149,8 +123,6 @@ IMPACT_WEIGHTS = {
 
 WEB_CHECK_ENABLED = False
 USE_LLM = False
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-LLM_MODEL = "qwen/qwen3.8-27b"
 
 # ──────────────────────────────────────────────────────────────────────────── #
 # MUTABLE TOGGLE CONFIG (A/B testable at runtime)
@@ -266,11 +238,9 @@ def load_all_csvs(data_dir: str) -> pd.DataFrame:
     raw["ou_under"] = pin_u.fillna(max_u).fillna(avg_u)
 
     for side in ("_H", "_D", "_A"):
-        raw[f"odds{side}"] = (raw[f"open_pin{side}"].fillna(raw[f"open_max{side}"]).fillna(raw[f"open_avg{side}"])
-                               if False else
-                               (raw[f"open_pin{side}"].fillna(raw[f"open_max{side}"])
-                                .fillna(raw[f"open_avg{side}"])
-                                .fillna(raw[f"open_b365{side}"])))
+        raw[f"odds{side}"] = (raw[f"open_pin{side}"].fillna(raw[f"open_max{side}"])
+                              .fillna(raw[f"open_avg{side}"])
+                              .fillna(raw[f"open_b365{side}"]))
 
     key = raw["div"] + "|" + raw["date"].dt.strftime("%Y-%m-%d") + "|" + raw["HomeTeam"].astype(str) + "|" + raw["AwayTeam"].astype(str)
     raw = raw[~key.duplicated(keep="first")].copy()
@@ -586,7 +556,7 @@ def build_crosswalk(csv_df: pd.DataFrame, pq_dir: str) -> pd.DataFrame:
     with open(Path(OUTPUT_DIR) / "crosswalk_coverage.json", "w") as f:
         json.dump({"matched": len(merged), "total": len(csv_df), "coverage_pct": round(coverage * 100, 2)}, f, indent=2)
     if coverage < 0.70:
-        print(f"WARNING: coverage under 70% — most lineup/tactical features will be 0-filled noise for the uncovered rows.")
+        print("WARNING: coverage under 70% — most lineup/tactical features will be 0-filled noise for the uncovered rows.")
 
     return merged[["match_id", "id"]].rename(columns={"id": "fixture_id"})
 
@@ -923,13 +893,11 @@ def check_team_news(team: str) -> str:
         return f"CHECK_FAILED: {e}"
 
 def llm_audit(context: str) -> Tuple[str, str]:
-    if not USE_LLM or not GROQ_API_KEY:
+    from llm import ask, available
+    if not USE_LLM or not available():
         return "NOT_CHECKED", "LLM audit disabled"
     try:
-        from langchain_groq import ChatGroq
-        llm = ChatGroq(model=LLM_MODEL, temperature=0.0, api_key=GROQ_API_KEY)
-        resp = llm.invoke(f"You are a betting risk auditor. Reply 'AGREE' or 'FLAG' then one sentence.\n\n{context}")
-        text = resp.content if hasattr(resp, "content") else str(resp)
+        text = ask(f"You are a betting risk auditor. Reply 'AGREE' or 'FLAG' then one sentence.\n\n{context}")
         return ("FLAG" if "FLAG" in text.upper() else "AGREE"), text[:500]
     except Exception as e:
         return "CHECK_FAILED", str(e)

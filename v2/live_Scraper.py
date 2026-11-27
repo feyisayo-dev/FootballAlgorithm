@@ -1,64 +1,26 @@
 import asyncio
-import os
-from env_loader import load_env_file
-load_env_file()
-
-import json
-import warnings
-import logging
-import shutil                  # <-- Add this
-from datetime import datetime  # <-- Add this
+import sys
+from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 from playwright.async_api import async_playwright
 
-# Silence LangChain deprecation warnings
-warnings.filterwarnings("ignore", category=DeprecationWarning)
-logging.getLogger("langchain_core").setLevel(logging.ERROR)
+from leagues import LEAGUE_TO_DIV
+from llm import ask_json, available as llm_available
+from settings import LIVE_CSV_PATH
 
-from langchain_groq import ChatGroq
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
-LLM_MODEL = "qwen/qwen3.8-27b"
 USE_LLM_LEAGUE_CODE = True
 
-_llm = None
 _llm_league_cache = {}
 
-LEAGUE_TO_DIV = {
-    "england premier league": "E0",
-    "england championship": "E1",
-    "england league 1": "E2",
-    "england league 2": "E3",
-    "spain laliga": "SP1",
-    "spain laliga 2": "SP2",
-    "italy serie a": "I1",
-    "italy serie b": "I2",
-    "germany bundesliga": "D1",
-    "germany 2. bundesliga": "D2",
-    "france ligue 1": "F1",
-    "france ligue 2": "F2",
-    "netherlands eredivisie": "N1",
-    "belgium Pro League": "B1",
-    "Portugal Liga Portugal": "P1",
-    "Turkiye Super Lig": "T1",
-    "scotland premiership": "SC0",
-    "Norway Eliteserien" : "NOR"
-}
-
-def _get_llm():
-    global _llm
-    if _llm is None and GROQ_API_KEY:
-        _llm = ChatGroq(model=LLM_MODEL, temperature=0.0, api_key=GROQ_API_KEY)
-    return _llm
 
 def _guess_league_code_with_llm(raw_name: str) -> str:
     if raw_name in _llm_league_cache:
         return _llm_league_cache[raw_name]
 
     code = "OTHER"
-    llm = _get_llm()
-    if llm is not None:
+    if llm_available():
         try:
             known = ", ".join(f'"{name}" -> "{div}"' for name, div in LEAGUE_TO_DIV.items())
             prompt = f"""
@@ -72,11 +34,8 @@ def _guess_league_code_with_llm(raw_name: str) -> str:
             Return ONLY a valid JSON object. Do not include markdown tags.
             Format: {{"league_code": "E0"}}
             """
-            response = llm.invoke(prompt)
-            content = response.content.strip().replace("```json", "").replace("```", "")
-            data = json.loads(content)
-            guessed = str(data.get("league_code", "OTHER")).strip()
-            code = guessed if guessed else "OTHER"
+            guessed = str(ask_json(prompt).get("league_code", "OTHER")).strip()
+            code = guessed or "OTHER"
         except Exception:
             code = "OTHER"
 
@@ -94,23 +53,93 @@ def clean_league_code(raw_name: str) -> str:
 
     return "OTHER"
 
+SPORTYBET_URL = "https://www.sportybet.com/ng/sport/football/today/"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+NAV_ATTEMPTS = 3
+NAV_TIMEOUT_MS = 45000
+SELECTOR_TIMEOUT_MS = 45000
+BLOCKED_RESOURCES = {"image", "media", "font"}
+BLOCKED_HOSTS = ("google-analytics", "googletagmanager", "doubleclick", "facebook.net",
+                 "hotjar", "sentry.io", "newrelic", "clarity.ms", "criteo")
+HEADLESS = "--headful" not in sys.argv      # `--headful` shows the browser, for debugging
+
+
+async def _block_heavy(route):
+    """Drop images, fonts, media and trackers.
+
+    SportyBet polls odds continuously, so its network NEVER goes idle - that is exactly why
+    wait_until="networkidle" timed out after 60s. Waiting for the DOM and the first league
+    block is both correct and much faster, and blocking the heavy sub-resources makes the
+    first render arrive in seconds."""
+    try:
+        request = route.request
+        if request.resource_type in BLOCKED_RESOURCES or any(h in request.url for h in BLOCKED_HOSTS):
+            await route.abort()
+        else:
+            await route.continue_()
+    except Exception:
+        try:
+            await route.continue_()
+        except Exception:
+            pass
+
+
+async def _open_today(page, log=print):
+    """Load the fixture list with retries. Waits for DOM + the first league block, not idle."""
+    last_error = None
+    for attempt in range(1, NAV_ATTEMPTS + 1):
+        try:
+            await page.goto(SPORTYBET_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+            try:
+                await page.wait_for_selector(".match-league", timeout=SELECTOR_TIMEOUT_MS)
+            except Exception:                       # the list may need a second render pass
+                await page.reload(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                await page.wait_for_selector(".match-league", timeout=SELECTOR_TIMEOUT_MS)
+            await page.wait_for_timeout(1500)       # let the odds grid fill in
+            return True
+        except Exception as exc:
+            last_error = exc
+            pause = 5 * attempt
+            log(f"⚠️  load attempt {attempt}/{NAV_ATTEMPTS} failed: {str(exc)[:140]}")
+            if attempt < NAV_ATTEMPTS:
+                log(f"    retrying in {pause}s")
+                await asyncio.sleep(pause)
+    log(f"⚠️  could not load {SPORTYBET_URL} after {NAV_ATTEMPTS} attempts: {last_error}")
+    return False
+
+
+async def _save_failure_screenshot(page):
+    """A picture of what the browser actually saw makes the next failure diagnosable."""
+    try:
+        folder = Path(__file__).resolve().parent / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"scrape_fail_{datetime.now():%Y%m%d_%H%M%S}.png"
+        await page.screenshot(path=str(path))
+        print(f"🖼  screenshot for diagnosis: {path}")
+    except Exception:
+        pass
+
+
 async def scrape_sportybet_football():
     print("🚀 Launching Headless Scraper for SportyBet (Async Mode)...")
     matches_data = []
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36"
-        )
+        browser = await p.chromium.launch(headless=HEADLESS,
+                                          args=["--disable-blink-features=AutomationControlled"])
+        context = await browser.new_context(user_agent=USER_AGENT, locale="en-NG",
+                                            viewport={"width": 1366, "height": 900})
+        await context.route("**/*", _block_heavy)
+        await context.add_init_script(
+            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
         page = await context.new_page()
 
         print("🌐 Loading SportyBet Football Today...")
-        try:
-            await page.goto("https://www.sportybet.com/ng/sport/football/", timeout=60000, wait_until="networkidle")
-        except Exception as e:
-            print(f"⚠️ Page load timeout or error: {e}")
+        if not await _open_today(page):
+            await _save_failure_screenshot(page)
             await browser.close()
+            print("❌ Could not reach SportyBet. Keeping the previous shared file.")
             return pd.DataFrame()
 
         page_num = 1
@@ -118,9 +147,9 @@ async def scrape_sportybet_football():
         while True:
             print(f"📄 Scraping Page {page_num}...")
             try:
-                await page.wait_for_selector(".match-league", timeout=15000)
+                await page.wait_for_selector(".match-league", timeout=SELECTOR_TIMEOUT_MS)
             except Exception:
-                print("⚠️ No match containers found on this page.")
+                print("⚠️  No match containers found on this page.")
                 break
 
             await asyncio.sleep(2)
@@ -233,21 +262,42 @@ async def scrape_sportybet_football():
     return df
 
 if __name__ == "__main__":
+    import sys
+
+    import sporty_data as S
+
+    if "--probe" in sys.argv:
+        parsed = asyncio.run(scrape_sportybet_football())
+        print(f"probe: parsed {len(parsed)} matches (shared file untouched)")
+        raise SystemExit(0 if len(parsed) else 1)
+
+    # The scrape lives in shared/ and is shared by every version. It is reused when it is
+    # from the current SportyBet slate (published at 01:00 UTC+1) and younger than
+    # --max-age minutes (default 120, because prices move inside a slate).
+    max_age = S.DEFAULT_MAX_AGE_MIN
+    if "--max-age" in sys.argv:
+        max_age = int(sys.argv[sys.argv.index("--max-age") + 1])
+    force = "--force" in sys.argv
+
+    status = S.odds_status(LIVE_CSV_PATH, max_age)
+    if status["fresh"] and not force:
+        print(f"↩️  Reusing the shared scrape ({status['reason']})")
+        print(S.describe(LIVE_CSV_PATH, max_age))
+        raise SystemExit(0)
+
+    print(f"🔄 Scraping: {status['reason']}")
     live_fixtures = asyncio.run(scrape_sportybet_football())
-    
-    if not live_fixtures.empty:
-        filename = "live_sportybet_odds.csv"
-        backup_folder = "old_data"
-        
-        # If an older odds file exists, move it to the backup folder with a timestamp
-        if os.path.exists(filename):
-            os.makedirs(backup_folder, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_path = os.path.join(backup_folder, f"live_sportybet_{timestamp}.csv")
-            
-            shutil.move(filename, backup_path)
-            print(f"📦 Archived previous data to {backup_path}")
-            
-        # Save the freshly scraped data
-        live_fixtures.to_csv(filename, index=False)
-        print(f"💾 Saved new live odds to {filename}")
+
+    if live_fixtures.empty:
+        print("❌ Scrape returned nothing - keeping the previous shared file untouched.")
+        raise SystemExit(1)
+
+    archived = S.archive_scrape(LIVE_CSV_PATH)
+    if archived:
+        print(f"📦 Archived previous scrape to {archived}")
+
+    live_fixtures.to_csv(LIVE_CSV_PATH, index=False)
+    meta = S.write_meta(rows=len(live_fixtures), source="live_Scraper.py")
+    print(f"💾 Saved {len(live_fixtures)} matches to {LIVE_CSV_PATH}")
+    print(f"   slate {meta['slate']}  expires {meta['slate_expires_utc']}  "
+          f"(shared by every version)")
