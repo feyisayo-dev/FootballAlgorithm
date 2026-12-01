@@ -46,3 +46,6 @@ Thumbs.db
 # data/
 # datasets/
 # training_data/
+*.zip
+*.png
+*.cmd

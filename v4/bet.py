@@ -463,7 +463,7 @@ def run_live_parquet_bot():
             "Step 2: Evaluate the true football context (pedigree, league dynamics, typical home advantage).\n"
             "Step 3: Evaluate the algorithm's 'Pick'. If it backs a market underdog (e.g., X2 against a favorite), DOES IT MAKE TACTICAL SENSE? Is the home team a false favorite vulnerable to a 'Style Clash'? Is the underdog fighting for 'Desperation' survival? If the tactical narrative justifies the algorithmic edge, mark it 'bam'.\n"
             "Step 4: Look at previous H2H between both teams while playing away and home in their last 5 matches.\n"
-            "Step 5: If the pick contradicts strong historical H2H trends, or if the algorithm is forcing a tactical narrative that doesn't actually fit the teams, mark it 'risky'. Only flag a pick as 'off' if it is utterly illogical (e.g., backing a severely outclassed relegation team away at a rested title contender).\n\n"
+            "Step 5: If the pick contradicts strong historical H2H trends, or if the algorithm is forcing a tactical narrative that doesn't actually fit the teams, mark it 'risky'. Only flag a pick as 'off' if it is utterly illogical (e.g., backing a severely outclassed relegation team away at a rested title contender, or a team with bad losing streak and they are facing a team with a good streak).\n\n"
             "Return ONLY a valid JSON object in this exact structure without markdown formatting:\n"
             "{\n"
             '  "ticket_1": {\n'

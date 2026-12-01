@@ -971,7 +971,13 @@ def run_unified_simulation(df: pd.DataFrame, final_ratings: Dict[int, float],
     id_to_name.update(dict(zip(df["away_id"], df["AwayTeam"])))
     id_to_name.update(dict(zip(df["home_id"], df["HomeTeam"])))
 
-    valid_mask = df["odds_H"].notna() & df["ou_over"].notna()
+    odds_cols = ["odds_H", "odds_D", "odds_A", "ou_over", "ou_under"]
+    valid_mask = (
+        df[odds_cols]
+        .apply(pd.to_numeric, errors="coerce")
+        .gt(1.0)
+        .all(axis=1)
+    )
     df = df[valid_mask].copy()
 
     features_xg  = [f for f in feature_cols(df, "XG")  if df[f].nunique() > 1 and not df[f].isna().all()]
@@ -1404,6 +1410,51 @@ def _run_combo_jobs(jobs: List[dict], featured_data, final_ratings,
         except OSError:
             pass
     return results
+def _flat_unit_pain(bets_df: pd.DataFrame, won_col: str, odds_col: str) -> dict:
+    """Evaluates pure signal quality using flat 1-unit stakes (no Kelly/drawdown masking)."""
+    if bets_df.empty:
+        return {
+            "flat_roi_pct": 0.0,
+            "flat_max_dd_units": 0.0,
+            "flat_max_loss_streak": 0,
+            "worst_season_flat_roi_pct": 0.0,
+        }
+
+    won = bets_df[won_col].to_numpy(dtype=int)
+    odds = bets_df[odds_col].to_numpy(dtype=float)
+    unit_pnl = np.where(won == 1, odds - 1.0, -1.0)
+
+    # 1. Flat ROI %
+    flat_roi = float(unit_pnl.mean() * 100.0)
+
+    # 2. Max Drawdown in flat units (peak-to-trough drop in cumulative units)
+    cum_units = np.cumsum(unit_pnl)
+    running_peak = np.maximum.accumulate(np.insert(cum_units, 0, 0.0))[1:]
+    drawdowns = running_peak - cum_units
+    max_dd_units = float(drawdowns.max()) if len(drawdowns) else 0.0
+
+    # 3. Longest consecutive losing streak
+    streak = max_streak = 0
+    for w in won:
+        if w == 0:
+            streak += 1
+            if streak > max_streak:
+                max_streak = streak
+        else:
+            streak = 0
+
+    # 4. Cross-season stability: worst single-season flat ROI %
+    tmp = pd.DataFrame({"season": bets_df["season"].to_numpy(), "pnl": unit_pnl})
+    season_rois = tmp.groupby("season")["pnl"].mean() * 100.0
+    worst_season_roi = float(season_rois.min()) if len(season_rois) else 0.0
+
+    return {
+        "flat_roi_pct": round(flat_roi, 3),
+        "flat_max_dd_units": round(max_dd_units, 2),
+        "flat_max_loss_streak": int(max_streak),
+        "worst_season_flat_roi_pct": round(worst_season_roi, 3),
+    }
+
 
 def _summarize_telemetry(tel: pd.DataFrame) -> dict:
     if tel is None or not len(tel):
@@ -1413,6 +1464,8 @@ def _summarize_telemetry(tel: pd.DataFrame) -> dict:
             "total_bets": 0, "total_stake": 0.0, "total_pnl": 0.0, "combined_roi_pct": 0.0,
             "xg_bank_final": BANKROLL_START, "clf_bank_final": BANKROLL_START,
             "bank_sum_final": 2 * BANKROLL_START, "bank_sum_delta": 0.0,
+            "flat_roi_pct": 0.0, "flat_max_dd_units": 0.0, "flat_max_loss_streak": 0,
+            "worst_season_flat_roi_pct": 0.0, "pain_adjusted_score": 0.0,
         }
 
     xg = tel[tel["xg_decision_status"] == "EXECUTED"]
@@ -1426,6 +1479,22 @@ def _summarize_telemetry(tel: pd.DataFrame) -> dict:
     xg_bank_final = float(tel["xg_bankroll_after"].iloc[-1])
     clf_bank_final = float(tel["clf_bankroll_after"].iloc[-1])
     bank_sum_final = xg_bank_final + clf_bank_final
+
+    # Combine xG and CLF executed bets chronologically for true 1-unit flat evaluation
+    xg_flat_df = xg[["season", "xg_won", "xg_target_odds"]].rename(
+        columns={"xg_won": "won", "xg_target_odds": "odds"}
+    )
+    clf_flat_df = clf[["season", "clf_won", "clf_target_odds"]].rename(
+        columns={"clf_won": "won", "clf_target_odds": "odds"}
+    )
+    all_bets_flat = pd.concat([xg_flat_df, clf_flat_df], ignore_index=True)
+    pain = _flat_unit_pain(all_bets_flat, "won", "odds")
+
+    pain_adjusted_score = (
+        pain["flat_roi_pct"] / max(pain["flat_max_dd_units"], 1.0)
+        if pain["flat_roi_pct"] > 0
+        else pain["flat_roi_pct"]
+    )
 
     return {
         "xg_bets": int(len(xg)),
@@ -1446,7 +1515,21 @@ def _summarize_telemetry(tel: pd.DataFrame) -> dict:
         "clf_bank_final": clf_bank_final,
         "bank_sum_final": bank_sum_final,
         "bank_sum_delta": bank_sum_final - 2 * BANKROLL_START,
+        "flat_roi_pct": pain["flat_roi_pct"],
+        "flat_max_dd_units": pain["flat_max_dd_units"],
+        "flat_max_loss_streak": pain["flat_max_loss_streak"],
+        "worst_season_flat_roi_pct": pain["worst_season_flat_roi_pct"],
+        "pain_adjusted_score": round(pain_adjusted_score, 4),
     }
+
+
+def _select_eligible_combos(df: pd.DataFrame, min_bets: int) -> pd.DataFrame:
+    """Prefer combos meeting min_bets AND profitable in every validation season."""
+    eligible = df[(df["total_bets"] >= min_bets) & (df["worst_season_flat_roi_pct"] > 0)].copy()
+    if eligible.empty:
+        eligible = df[df["total_bets"] >= min_bets].copy()
+    return eligible
+
 
 def run_toggle_sweep(featured_data, final_ratings,
                      fast: bool = True,
@@ -1457,7 +1540,8 @@ def run_toggle_sweep(featured_data, final_ratings,
     """
     Stage 1: fast sweep of all 16 toggle combos (process-parallel).
     Stage 2: re-run top-N combos in full mode to confirm (SAME seasons as stage 1).
-    Winner: highest bank_sum_final (tiebreak on combined_roi_pct).
+    Winner: highest flat-unit pain_adjusted_score (flat ROI / max drawdown units),
+            preferring combos positive across every validation season.
     Persists winner to OUTPUT_DIR/best_toggles.json.
     """
     if n_workers is None:
@@ -1488,17 +1572,20 @@ def run_toggle_sweep(featured_data, final_ratings,
 
     # ── Stage 2: confirm top-N in full mode ──
     if finalize_top_n > 0:
-        eligible = df[df["total_bets"] >= min_bets]
+        eligible = _select_eligible_combos(df, min_bets)
         if eligible.empty:
             eligible = df
-        top_n = eligible.sort_values("bank_sum_final", ascending=False).head(finalize_top_n)
+        top_n = eligible.sort_values(
+            ["pain_adjusted_score", "flat_roi_pct", "flat_max_dd_units"],
+            ascending=[False, False, True],
+        ).head(finalize_top_n)
 
         print(f"\n{'='*90}\nStage 2: re-running top {len(top_n)} combos in FULL mode\n{'='*90}")
 
         stage2_jobs = [{
             "combo": tuple(bool(row[k]) for k in _TOGGLE_KEYS),
             "fast": False,
-            "seasons_override": seasons_override,   # was None -> leaked outer seasons into selection
+            "seasons_override": seasons_override,
             "output_subdir": str(sweep_dir / f"FULL_{row['combo']}"),
         } for _, row in top_n.iterrows()]
 
@@ -1511,40 +1598,45 @@ def run_toggle_sweep(featured_data, final_ratings,
             json.dump(full_results, f, indent=2, default=str)
 
     # ── Pick winner ──
-    eligible = df[df["total_bets"] >= min_bets].copy()
+    eligible = _select_eligible_combos(df, min_bets)
     if eligible.empty:
         print(f"\n⚠️  No combo hit min_bets={min_bets}. Falling back to baseline.")
         winner = df[df["combo"] == "BASELINE"].iloc[0] if "BASELINE" in df["combo"].values else df.iloc[0]
     else:
         winner = eligible.sort_values(
-            ["bank_sum_final", "combined_roi_pct"],
-            ascending=[False, False],
+            ["pain_adjusted_score", "flat_roi_pct", "flat_max_dd_units"],
+            ascending=[False, False, True],
         ).iloc[0]
 
     best_cfg = {k: bool(winner[k]) for k in _TOGGLE_KEYS}
 
     # ── Pretty leaderboard ──
-    print(f"\n{'='*90}\nLEADERBOARD (sorted by final bankroll)\n{'='*90}")
-    show = df.sort_values("bank_sum_final", ascending=False).head(10)
+    print(f"\n{'='*90}\nLEADERBOARD (sorted by flat-unit pain-adjusted score)\n{'='*90}")
+    show = df.sort_values(
+        ["pain_adjusted_score", "flat_roi_pct", "flat_max_dd_units"],
+        ascending=[False, False, True],
+    ).head(10)
     for _, r in show.iterrows():
         flag = " 🏆" if r["combo"] == winner["combo"] else ""
         print(f"  {r['combo']:<45} bets={r['total_bets']:>4}  "
-              f"roi={r['combined_roi_pct']:+6.2f}%  "
-              f"final=${r['bank_sum_final']:>9,.0f}{flag}")
+              f"flat_roi={r['flat_roi_pct']:+6.2f}%  "
+              f"worst_szn={r['worst_season_flat_roi_pct']:+6.2f}%  "
+              f"max_dd={r['flat_max_dd_units']:>5.1f}u  "
+              f"streak={int(r['flat_max_loss_streak']):>2}  "
+              f"score={r['pain_adjusted_score']:+6.2f}{flag}")
 
     print(f"\n🏆 WINNER: {winner['combo']}")
     print(f"   Config: {best_cfg}")
-    print(f"   Final bankroll: ${winner['bank_sum_final']:,.0f} "
-          f"(Δ${winner['bank_sum_delta']:+,.0f})")
-    print(f"   Total bets: {winner['total_bets']},  "
-          f"ROI: {winner['combined_roi_pct']:+.2f}%")
+    print(f"   Flat ROI: {winner['flat_roi_pct']:+.2f}%  |  Worst season ROI: {winner['worst_season_flat_roi_pct']:+.2f}%")
+    print(f"   Max drawdown: {winner['flat_max_dd_units']:.2f} units  |  Max losing streak: {int(winner['flat_max_loss_streak'])} bets")
+    print(f"   Simulated final bankroll: ${winner['bank_sum_final']:,.0f} (Δ${winner['bank_sum_delta']:+,.0f})")
+    print(f"   Total bets: {winner['total_bets']}")
     print(f"{'='*90}\n")
 
     with open(Path(OUTPUT_DIR) / "best_toggles.json", "w") as f:
         json.dump(best_cfg, f, indent=2)
 
     return best_cfg, df
-
 # ──────────────────────────────────────────────────────────────────────────── #
 # 7. PRODUCTION MODELS
 # ──────────────────────────────────────────────────────────────────────────── #

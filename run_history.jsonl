@@ -68,3 +68,54 @@
 {"time": "2026-11-27T13:05:18", "version": "v4", "script": "league_data.py", "args": [], "exit": 0, "seconds": 39.2}
 {"time": "2026-11-27T13:13:45", "version": "v4", "script": "live_Scraper.py", "args": ["--max-age", "120"], "exit": 0, "seconds": 506.3}
 {"time": "2026-11-27T13:19:31", "version": "v4", "script": "process.py", "args": [], "exit": 1, "seconds": 345.6}
+{"time": "2026-11-27T13:39:50", "version": "v4", "script": "process.py", "args": [], "exit": 1, "seconds": 18.1}
+{"time": "2026-11-27T13:43:29", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--all", "--force"], "exit": 1, "seconds": 1475.9}
+{"time": "2026-11-27T13:53:23", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--all"], "exit": 1, "seconds": 0.8}
+{"time": "2026-11-27T13:54:26", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--all", "--force"], "exit": 130, "seconds": 0.8}
+{"time": "2026-11-27T14:00:08", "version": "v4", "script": "process.py", "args": [], "exit": 1, "seconds": 15.7}
+{"time": "2026-11-27T14:00:36", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--all"], "exit": 0, "seconds": 367.0}
+{"time": "2026-11-27T14:02:06", "version": "v3", "script": "run_pipeline.py", "args": ["run"], "exit": 1, "seconds": 2.6}
+{"time": "2026-11-27T14:02:26", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--confirm-production"], "exit": 1, "seconds": 2.9}
+{"time": "2026-11-27T14:02:38", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--stage", "8"], "exit": 1, "seconds": 3.1}
+{"time": "2026-11-27T14:03:54", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--stage", "8", "--confirm-production"], "exit": 0, "seconds": 59.8}
+{"time": "2026-11-27T14:07:24", "version": "v1", "script": "process.py", "args": [], "exit": 0, "seconds": 199.6}
+{"time": "2026-11-27T14:10:05", "version": "v2", "script": "process.py", "args": [], "exit": 0, "seconds": 160.8}
+{"time": "2026-11-27T14:20:16", "version": "v4", "script": "process.py", "args": [], "exit": 1, "seconds": 8.0}
+{"time": "2026-11-27T14:23:13", "version": "v3", "script": "process.py", "args": [], "exit": 0, "seconds": 788.1}
+{"time": "2026-11-27T14:26:02", "version": "v4", "script": "process.py", "args": [], "exit": 0, "seconds": 168.5}
+{"time": "2026-11-28T00:12:59", "version": "v4", "script": "grader.py", "args": ["grade"], "exit": 130, "seconds": 86.7}
+{"time": "2026-11-28T00:36:56", "version": "v4", "script": "replay_old_matches.py", "args": [], "exit": 0, "seconds": 287.6}
+{"time": "2026-11-28T00:38:05", "version": "v3", "script": "run_pipeline.py", "args": ["run", "--stage", "2", "--force"], "exit": 0, "seconds": 803.1}
+{"time": "2026-11-28T01:02:28", "version": "v4", "script": "live_Scraper.py", "args": ["--max-age", "120"], "exit": 0, "seconds": 138.1}
+{"time": "2026-11-28T01:04:51", "version": "v1", "script": "process.py", "args": [], "exit": 0, "seconds": 143.6}
+{"time": "2026-11-28T01:07:33", "version": "v2", "script": "process.py", "args": [], "exit": 0, "seconds": 161.9}
+{"time": "2026-11-28T01:13:29", "version": "v3", "script": "process.py", "args": [], "exit": 0, "seconds": 355.5}
+{"time": "2026-11-28T01:19:07", "version": "v4", "script": "process.py", "args": [], "exit": 0, "seconds": 337.9}
+{"time": "2026-11-28T01:21:26", "version": "v3", "script": "bet.py", "args": [], "exit": 130, "seconds": 18.3}
+{"time": "2026-11-28T02:15:04", "version": "v3", "script": "process.py", "args": [], "exit": 130, "seconds": 3213.9}
+{"time": "2026-11-28T02:17:15", "version": "v3", "script": "bet.py", "args": [], "exit": 0, "seconds": 128.6}
+{"time": "2026-11-29T10:08:00", "version": "v4", "script": "league_data.py", "args": [], "exit": 130, "seconds": 15.5}
+{"time": "2026-11-29T10:08:05", "version": "v4", "script": "live_Scraper.py", "args": ["--max-age", "120"], "exit": 130, "seconds": 5.0}
+{"time": "2026-11-29T10:08:05", "version": "v1", "script": "process.py", "args": [], "exit": 130, "seconds": 0.1}
+{"time": "2026-11-29T10:08:05", "version": "v2", "script": "process.py", "args": [], "exit": 130, "seconds": 0.2}
+{"time": "2026-11-29T10:08:06", "version": "v3", "script": "process.py", "args": [], "exit": 130, "seconds": 0.4}
+{"time": "2026-11-29T10:08:06", "version": "v4", "script": "process.py", "args": [], "exit": 130, "seconds": 0.1}
+{"time": "2026-11-29T10:09:19", "version": "v4", "script": "league_data.py", "args": [], "exit": 0, "seconds": 35.2}
+{"time": "2026-11-29T10:34:02", "version": "v4", "script": "live_Scraper.py", "args": ["--max-age", "120"], "exit": 1, "seconds": 1483.5}
+{"time": "2026-11-29T14:46:26", "version": "v4", "script": "process.py", "args": [], "exit": 0, "seconds": 2090.4}
+{"time": "2026-11-29T14:58:50", "version": "v1", "script": "process.py", "args": [], "exit": 130, "seconds": 1.0}
+{"time": "2026-11-29T15:02:25", "version": "v1", "script": "process.py", "args": [], "exit": 0, "seconds": 210.2}
+{"time": "2026-11-29T15:06:54", "version": "v2", "script": "process.py", "args": [], "exit": 0, "seconds": 268.9}
+{"time": "2026-11-29T15:31:01", "version": "v3", "script": "process.py", "args": [], "exit": 0, "seconds": 1446.8}
+{"time": "2026-11-29T15:31:03", "version": "v4", "script": "process.py", "args": [], "exit": 130, "seconds": 2.6}
+{"time": "2026-11-30T14:19:17", "version": "v4", "script": "league_data.py", "args": [], "exit": 0, "seconds": 50.1}
+{"time": "2026-11-30T14:22:26", "version": "v4", "script": "live_Scraper.py", "args": ["--max-age", "120"], "exit": 0, "seconds": 189.1}
+{"time": "2026-11-30T14:26:55", "version": "v1", "script": "process.py", "args": [], "exit": 0, "seconds": 268.8}
+{"time": "2026-11-30T14:29:29", "version": "v2", "script": "process.py", "args": [], "exit": 0, "seconds": 153.7}
+{"time": "2026-11-30T14:39:27", "version": "v3", "script": "process.py", "args": [], "exit": 1073807364, "seconds": 598.6}
+{"time": "2026-11-30T14:39:28", "version": "v4", "script": "process.py", "args": [], "exit": 3221226091, "seconds": 0.4}
+{"time": "2026-12-01T05:58:48", "version": "v4", "script": "live_Scraper.py", "args": ["--max-age", "120"], "exit": 0, "seconds": 224.4}
+{"time": "2026-12-01T06:03:22", "version": "v1", "script": "process.py", "args": [], "exit": 0, "seconds": 274.2}
+{"time": "2026-12-01T06:08:31", "version": "v2", "script": "process.py", "args": [], "exit": 0, "seconds": 308.9}
+{"time": "2026-12-01T06:19:55", "version": "v3", "script": "process.py", "args": [], "exit": 0, "seconds": 683.9}
+{"time": "2026-12-01T06:27:25", "version": "v4", "script": "process.py", "args": [], "exit": 0, "seconds": 449.9}

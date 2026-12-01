@@ -6,4 +6,4 @@ cd /d "%~dp0"
 set "PY=pythonw.exe"
 where pythonw.exe >nul 2>nul || set "PY=python.exe"
 
-start "sporty-daily" /min %PY% "%~dp0daily.py" --version v4 --at 09:00 --interval 20
+start "sporty-daily" /min %PY% "%~dp0daily.py" --version all --at 09:00 --interval 20
