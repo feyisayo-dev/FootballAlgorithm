@@ -169,7 +169,7 @@ def load_all_csvs(data_dir: str) -> pd.DataFrame:
         try:
             df = pd.read_csv(path, encoding="latin-1", on_bad_lines="skip", low_memory=False)
             df = df.loc[:, ~df.columns.str.match(r"^Unnamed")]
-            df.columns = [c.strip().strip("\ufeff") for c in df.columns]
+            df.columns = [c.replace("\u00ef\u00bb\u00bf", "").replace("\ufeff", "").strip() for c in df.columns]
             if "HomeTeam" not in df.columns or "AwayTeam" not in df.columns:
                 continue
             df = df.dropna(subset=["HomeTeam", "AwayTeam"])
@@ -196,7 +196,7 @@ def load_all_csvs(data_dir: str) -> pd.DataFrame:
     raw = raw[raw["date"].notna()].copy()
     raw["season"] = np.where(raw["date"].dt.month >= 7, raw["date"].dt.year, raw["date"].dt.year - 1).astype(int)
     raw = raw[raw["season"] >= TRAIN_START].copy()
-    raw["div"] = raw["Div"].astype(str).str.strip() if "Div" in raw.columns else "UNK"
+    raw["div"] = raw["Div"].fillna("UNK").astype(str).str.strip() if "Div" in raw.columns else "UNK"
 
     raw["gh"] = pd.to_numeric(raw.get("FTHG", raw.get("HG")), errors="coerce")
     raw["ga"] = pd.to_numeric(raw.get("FTAG", raw.get("AG")), errors="coerce")
@@ -1010,8 +1010,8 @@ def run_unified_simulation(df: pd.DataFrame, final_ratings: Dict[int, float],
             odds_1x = 1.0 / ((1.0 / o_h) + (1.0 / o_d))
             odds_x2 = 1.0 / ((1.0 / o_d) + (1.0 / o_a))
             mkt_ph, mkt_pa = 1.0 / o_h, 1.0 / o_a
-            mkt_over, mkt_under = 1.0 / o_over, 1.0 / o_under
-            mkt_p_over = mkt_over / (mkt_over + mkt_under)
+            mkt_over, mkt_under = (1.0 / o_over, 1.0 / o_under) if (o_over > 1.0 and o_under > 1.0) else (0.0, 0.0)
+            mkt_p_over = (mkt_over / (mkt_over + mkt_under)) if (mkt_over + mkt_under) > 0 else 0.5
 
             xg_h_val, xg_a_val = float(xg_h_arr[i]), float(xg_a_arr[i])
             p_ph, p_pd, p_pa, p_p_over = bivariate_poisson_probs(xg_h_val, xg_a_val)

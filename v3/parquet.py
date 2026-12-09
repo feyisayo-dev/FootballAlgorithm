@@ -1049,8 +1049,8 @@ def run_unified_simulation(df: pd.DataFrame, final_ratings: Dict[int, float],
             odds_1x = 1.0 / ((1.0 / o_h) + (1.0 / o_d))
             odds_x2 = 1.0 / ((1.0 / o_d) + (1.0 / o_a))
             mkt_ph, mkt_pa = 1.0 / o_h, 1.0 / o_a
-            mkt_over, mkt_under = 1.0 / o_over, 1.0 / o_under
-            mkt_p_over = mkt_over / (mkt_over + mkt_under)
+            mkt_over, mkt_under = (1.0 / o_over, 1.0 / o_under) if (o_over > 1.0 and o_under > 1.0) else (0.0, 0.0)
+            mkt_p_over = (mkt_over / (mkt_over + mkt_under)) if (mkt_over + mkt_under) > 0 else 0.5
 
             xg_h_val, xg_a_val = float(xg_h_arr[i]), float(xg_a_arr[i])
             p_ph, p_pd, p_pa, p_p_over = bivariate_poisson_probs(xg_h_val, xg_a_val)

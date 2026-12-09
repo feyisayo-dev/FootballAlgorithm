@@ -26,7 +26,9 @@ INPUT_JSON_PATH = Path(OUTPUT_DIR) / "live_acca_tickets.json"
 OUTPUT_TXT_PATH = Path(OUTPUT_DIR) / "whatsapp_tickets.txt"
 
 # Audit verdicts that count as approved. 
-ALLOWED_AUDIT = {"bam", "keep", "risky"}
+# New AI verdicts -> the two buckets this script understands. RISKY / NO BAM / BLIND / UNAUDITED never appear.
+STATUS_MAP = {"banker": "bam", "bam": "bam", "switch": "bam", "keep": "bam", "small bam": "risky"}
+ALLOWED_AUDIT = set(STATUS_MAP)
 
 MAX_BUILD_ATTEMPTS = 3
 
@@ -113,6 +115,7 @@ def load_approved_legs(acca_data: list) -> list:
             verdict = str(audit.get("verdict") or audit.get("status") or "").lower()
             if verdict not in ALLOWED_AUDIT:
                 continue
+            verdict = STATUS_MAP[verdict]
             key = (leg["match"], leg["pick"])
             if key in seen:
                 continue

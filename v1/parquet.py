@@ -106,7 +106,7 @@ TEST_END = 2026
 # ── Toggle-sweep config ──
 RUN_TOGGLE_SWEEP = True          # set False to skip sweep and use defaults
 SWEEP_FAST = True                # fast approximate training during sweep
-SWEEP_SEASONS = None             # None = all test seasons, or e.g. [2023, 2024, 2025]
+SWEEP_SEASONS = [2021, 2022]    # sweep only on these seasons (same as v4); None = all test seasons (very slow)
 SWEEP_MIN_BETS = 10              # combos with fewer bets fall back to baseline
 SWEEP_FINALIZE_TOP_N = 2         # re-run top-N in full mode to confirm
 SWEEP_WORKERS = None             # None = auto (min(n_combos, cpu_count)); 1 = sequential
@@ -187,7 +187,7 @@ def load_all_csvs(data_dir: str) -> pd.DataFrame:
         try:
             df = pd.read_csv(path, encoding="latin-1", on_bad_lines="skip", low_memory=False)
             df = df.loc[:, ~df.columns.str.match(r"^Unnamed")]
-            df.columns = [c.strip().strip("\ufeff") for c in df.columns]
+            df.columns = [c.replace("\u00ef\u00bb\u00bf", "").replace("\ufeff", "").strip() for c in df.columns]
             if "HomeTeam" not in df.columns or "AwayTeam" not in df.columns:
                 continue
             df = df.dropna(subset=["HomeTeam", "AwayTeam"])
@@ -214,7 +214,7 @@ def load_all_csvs(data_dir: str) -> pd.DataFrame:
     raw = raw[raw["date"].notna()].copy()
     raw["season"] = np.where(raw["date"].dt.month >= 7, raw["date"].dt.year, raw["date"].dt.year - 1).astype(int)
     raw = raw[raw["season"] >= TRAIN_START].copy()
-    raw["div"] = raw["Div"].astype(str).str.strip() if "Div" in raw.columns else "UNK"
+    raw["div"] = raw["Div"].fillna("UNK").astype(str).str.strip() if "Div" in raw.columns else "UNK"
 
     raw["gh"] = pd.to_numeric(raw.get("FTHG", raw.get("HG")), errors="coerce")
     raw["ga"] = pd.to_numeric(raw.get("FTAG", raw.get("AG")), errors="coerce")
@@ -786,17 +786,23 @@ def train_poisson_xg(train: pd.DataFrame, test: pd.DataFrame, features: List[str
                     callbacks=[_lgb_progress("xG away", quiet=quiet)])
     return m_h.predict(test[features]), m_a.predict(test[features]), m_h, m_a
 
-def bivariate_poisson_probs(xg_h: float, xg_a: float, max_g: int = 10):
-    p1x2 = np.zeros(3)
-    p_over = 0.0
-    for h in range(max_g):
-        for a in range(max_g):
-            p = poisson.pmf(h, xg_h) * poisson.pmf(a, xg_a)
-            if h > a: p1x2[0] += p
-            elif h == a: p1x2[1] += p
-            else: p1x2[2] += p
-            if h + a > 2.5: p_over += p
-    return p1x2[0], p1x2[1], p1x2[2], p_over
+def bivariate_poisson_probs(xg_h: float, xg_a: float, max_g: int = None):
+    """Independent-Poisson H/D/A/Over2.5 probabilities on a tail-sized, renormalised grid.
+    (Name kept for compatibility; max_g is ignored.)"""
+    xg_h = max(float(xg_h), 1e-6)
+    xg_a = max(float(xg_a), 1e-6)
+    n = max(15, int(poisson.isf(1e-10, xg_h)) + 2, int(poisson.isf(1e-10, xg_a)) + 2)
+    idx = np.arange(n)
+    joint = np.outer(poisson.pmf(idx, xg_h), poisson.pmf(idx, xg_a))
+    s = joint.sum()
+    if not np.isfinite(s) or s <= 0:
+        return 1 / 3.0, 1 / 3.0, 1 / 3.0, 0.5
+    joint /= s
+    p_home = float(joint[np.tril_indices(n, k=-1)].sum())
+    p_away = float(joint[np.triu_indices(n, k=1)].sum())
+    p_draw = float(np.diag(joint).sum())
+    p_over = float(joint[(idx[:, None] + idx[None, :]) >= 3].sum())
+    return p_home, p_draw, p_away, p_over
 
 # ──────────────────────────────────────────────────────────────────────────── #
 # 4. TIER 1 — CALIBRATED CLASSIFIER
@@ -992,8 +998,8 @@ def run_unified_simulation(df: pd.DataFrame, final_ratings: Dict[int, float],
             odds_1x = 1.0 / ((1.0 / o_h) + (1.0 / o_d))
             odds_x2 = 1.0 / ((1.0 / o_d) + (1.0 / o_a))
             mkt_ph, mkt_pa = 1.0 / o_h, 1.0 / o_a
-            mkt_over, mkt_under = 1.0 / o_over, 1.0 / o_under
-            mkt_p_over = mkt_over / (mkt_over + mkt_under)
+            mkt_over, mkt_under = (1.0 / o_over, 1.0 / o_under) if (o_over > 1.0 and o_under > 1.0) else (0.0, 0.0)
+            mkt_p_over = (mkt_over / (mkt_over + mkt_under)) if (mkt_over + mkt_under) > 0 else 0.5
 
             xg_h_val, xg_a_val = float(xg_h_arr[i]), float(xg_a_arr[i])
             p_ph, p_pd, p_pa, p_p_over = bivariate_poisson_probs(xg_h_val, xg_a_val)
@@ -1444,7 +1450,7 @@ def run_toggle_sweep(featured_data, final_ratings,
         stage2_jobs = [{
             "combo": tuple(bool(row[k]) for k in _TOGGLE_KEYS),
             "fast": False,
-            "seasons_override": None,
+            "seasons_override": seasons_override,   # same seasons as stage 1 (was None = all seasons)
             "output_subdir": str(sweep_dir / f"FULL_{row['combo']}"),
         } for _, row in top_n.iterrows()]
 

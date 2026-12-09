@@ -26,6 +26,13 @@ PICK_MAP = {
     "Over 2.5":  {"marketId": "18", "outcomeId": "12", "specifier": "total=2.5"},
     "Under 2.5": {"marketId": "18", "outcomeId": "13", "specifier": "total=2.5"},
 }
+# bet.py writes HOME / AWAY / OVER25
+PICK_MAP.update({"HOME": PICK_MAP["1"], "AWAY": PICK_MAP["2"], "OVER25": PICK_MAP["Over 2.5"]})
+
+BOOKABLE = {"banker", "bam", "small bam", "switch"}
+STRONG = {"banker", "bam", "switch"}
+VERDICT_RANK = {"small bam": 1, "switch": 2, "bam": 2, "banker": 3}
+SIDE = {"HOME": "home", "1": "home", "1X": "home", "AWAY": "away", "2": "away", "X2": "away"}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -72,7 +79,7 @@ def load_reverse_team_cache(root_path: Path) -> dict[str, list[str]]:
     """
     reverse_map = defaultdict(list)
     cache_files = sorted(root_path.glob("**/team_mapping_cache.json"))
-    cache_files.sort(key=lambda p: 0 if "v3" in p.parts else 1)
+    cache_files.sort(key=lambda p: 0 if "v4" in p.parts else 1)
 
     if not cache_files:
         log.warning("No team_mapping_cache.json files found anywhere under root.")
@@ -263,6 +270,52 @@ def extract_version_label(path: Path, root_dir: Path) -> str:
     return "root"
 
 
+def verdict_of(leg) -> str:
+    return str((leg.get("llm_audit") or {}).get("status", "")).strip().lower()
+
+
+def load_vetoes(root_path, online_by_lower, reverse_cache) -> set:
+    """(eventId, pick) pairs any version marked NO BAM today."""
+    vetoes = set()
+    today = datetime.now().strftime("%Y-%m-%d")
+    for path in root_path.glob("**/ai_audit.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.error(f"Failed reading {path}: {exc}")
+            continue
+        if data.get("run_date") != today:
+            continue
+        for p in data.get("picks", []):
+            if p.get("verdict") == "no bam":
+                ev = resolve_match(p["match"], online_by_lower, reverse_cache, "VETO")
+                if ev:
+                    vetoes.add((ev["eventId"], p["pick"]))
+    return vetoes
+
+
+def pick_consensus(pool: dict, vetoes: set) -> list:
+    """pool: {(eventId, pick): entry}. At most one selection per match."""
+    best = {}
+    for (eid, pick), item in pool.items():
+        reason = None
+        if len(item["versions"]) < MIN_CONSENSUS_VERSIONS:
+            reason = "single version"
+        elif not item["strong"]:
+            reason = "only SMALL BAM"
+        elif (eid, pick) in vetoes:
+            reason = "a version says NO BAM"
+        elif any(e == eid and SIDE.get(p) and SIDE.get(pick) and SIDE[p] != SIDE[pick] for e, p in pool):
+            reason = "versions contradict each other"
+        log.info(f"[CONSENSUS CHECK] {'EXCLUDED: ' + reason if reason else 'INCLUDED'}: "
+                 f"'{item['best_leg']['online_match']}' {pick} -> versions={sorted(item['versions'])}")
+        if reason:
+            continue
+        if eid not in best or float(item["best_leg"].get("edge", 0)) > float(best[eid]["best_leg"].get("edge", 0)):
+            best[eid] = item
+    return list(best.values())
+
+
 def run_pipeline(root_dir="."):
     root_path = Path(root_dir)
     start_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -318,9 +371,9 @@ def run_pipeline(root_dir="."):
             all_legs = ticket.get("legs", [])
             bam_legs = [
                 leg for leg in all_legs
-                if str(leg.get("llm_audit", {}).get("status", "")).strip().lower() == "bam"
+                if verdict_of(leg) in BOOKABLE
             ]
-            log.info(f"[{version_label} | Ticket #{t_num}] {len(bam_legs)}/{len(all_legs)} legs are BAM.")
+            log.info(f"[{version_label} | Ticket #{t_num}] {len(bam_legs)}/{len(all_legs)} legs are bookable.")
 
             ticket_selections = []
             for leg in bam_legs:
@@ -349,28 +402,17 @@ def run_pipeline(root_dir="."):
                     version_selections.append(sel)
                     version_legs.append({**leg, "online_match": matched_ev["raw_match"]})
 
-                new_edge = float(leg.get("edge", 0) or 0)
-                if eid not in combined_bam_pool:
-                    combined_bam_pool[eid] = {
-                        "versions": {version_label},
-                        "picks_by_version": {version_label: pick},
-                        "best_selection": sel,
-                        "best_leg": {**leg, "online_match": matched_ev["raw_match"]},
-                        "best_version": version_label,
-                    }
-                else:
-                    entry = combined_bam_pool[eid]
-                    entry["versions"].add(version_label)
-                    entry["picks_by_version"][version_label] = pick
-                    old_edge = float(entry["best_leg"].get("edge", 0) or 0)
-                    if new_edge > old_edge:
-                        log.info(
-                            f"[MASTER POOL] Upgraded '{matched_ev['raw_match']}' pick to [{version_label}] "
-                            f"({pick}, edge={new_edge:.4f} > {old_edge:.4f})"
-                        )
-                        entry["best_selection"] = sel
-                        entry["best_leg"] = {**leg, "online_match": matched_ev["raw_match"]}
-                        entry["best_version"] = version_label
+                key = (eid, pick)
+                full_leg = {**leg, "online_match": matched_ev["raw_match"]}
+                entry = combined_bam_pool.setdefault(key, {
+                    "versions": set(), "picks_by_version": {}, "strong": False,
+                    "best_selection": sel, "best_leg": full_leg, "best_version": version_label,
+                })
+                entry["versions"].add(version_label)
+                entry["picks_by_version"][version_label] = f"{pick} ({verdict_of(leg)})"
+                entry["strong"] = entry["strong"] or verdict_of(leg) in STRONG
+                if VERDICT_RANK[verdict_of(leg)] > VERDICT_RANK[verdict_of(entry["best_leg"])]:
+                    entry.update(best_selection=sel, best_leg=full_leg, best_version=version_label)
 
             if ticket_selections:
                 t_code, t_url, _ = book_selections(ticket_selections, f"{version_label}|Ticket#{t_num}")
@@ -393,18 +435,8 @@ def run_pipeline(root_dir="."):
             log.warning(f"[{version_label}] No online BAM games available to book.")
 
     log.info("=== STEP 3: BOOKING COMBINED MASTER BAM ACCA (MULTI-VERSION CONSENSUS ONLY) ===")
-    consensus_items = [
-        item for item in combined_bam_pool.values()
-        if len(item["versions"]) >= MIN_CONSENSUS_VERSIONS
-    ]
-
-    for eid, item in combined_bam_pool.items():
-        v_list = sorted(item["versions"])
-        status_tag = "INCLUDED" if len(v_list) >= MIN_CONSENSUS_VERSIONS else "EXCLUDED (single-version only)"
-        log.info(
-            f"[CONSENSUS CHECK] {status_tag}: '{item['best_leg']['online_match']}' "
-            f"-> versions={v_list} | picks={item['picks_by_version']}"
-        )
+    vetoes = load_vetoes(root_path, online_by_lower, reverse_cache)
+    consensus_items = pick_consensus(combined_bam_pool, vetoes)
 
     master_selections = [item["best_selection"] for item in consensus_items]
     if master_selections:
@@ -418,6 +450,7 @@ def run_pipeline(root_dir="."):
                     "match": item["best_leg"]["online_match"],
                     "ticket_match": item["best_leg"]["match"],
                     "pick": item["best_leg"]["pick"],
+                    "verdict": verdict_of(item["best_leg"]),
                     "odds": item["best_leg"]["odds"],
                     "prob": item["best_leg"]["prob"],
                     "edge": item["best_leg"]["edge"],

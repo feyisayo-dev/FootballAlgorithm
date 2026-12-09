@@ -20,6 +20,7 @@ from langchain_community.tools import DuckDuckGoSearchRun
 warnings.filterwarnings("ignore")
 
 from llm import ask_json, available as llm_available
+from auditor import audit_candidates, save_audit, SINGLE_VERDICTS, ACCA_VERDICTS
 from parquet import (
     load_all_csvs, build_elo_with_streaks, assemble_features,
     build_contextual_features, compute_league_entropy_features,
@@ -36,13 +37,15 @@ LEDGER_PATH = Path(OUTPUT_DIR) / "live_bankroll_state.json"
 SINGLES_JSON_PATH = Path(OUTPUT_DIR) / "live_single_bets.json"
 
 if not llm_available():
-    print("⚠️  GROQ_API_KEY is not set (.env or environment): LLM injury check and acca audit will be SKIPPED.")
+    print("⚠️  GROQ_API_KEY is not set (.env or environment): LLM injury check and AI audit will be SKIPPED.")
 
 # ============================================================================ #
 # 🎛️ MASTER TOGGLES
 # ============================================================================ #
 USE_LLM_PREMATCH_INJURY = False    
-USE_LLM_POST_ACCA_AUDIT = True     
+USE_AI_AUDIT = True              # AI scrutinises every ML pick BEFORE stakes and accas
+MAX_SMALL_BAM_PER_ACCA = 1
+AUDIT_FOCUS = "Check for these angles and credit one only if the fact sheet shows it: STYLE CLASH (scoring/conceding profiles), FORTRESS (home record far above overall record), DESPERATION (near the bottom late in the season), FATIGUE (very short rest)."
 
 ACCA_LEG_MIN_PROB = 0.70
 ACCA_LEG_MIN_EDGE = 0.02
@@ -371,22 +374,50 @@ def run_live_parquet_bot():
             match_analysis["Market_Evaluations"][code] = {"Model_Prob": round(prob, 3), "Edge": round(edge, 3), "Status": status}
             if status == "PASSED":
                 tier, pick = code.split('_', 1)
+                clf_key = {"HOME": "clf_prob_H", "AWAY": "clf_prob_A", "1X": "clf_prob_1X", "X2": "clf_prob_X2", "OVER25": "clf_prob_over25"}[pick]
+                # safer market the AI may SWITCH to: only with real scraped odds that clear the double-chance floors
+                alternatives = {}
+                alt_name, alt_odds, alt_prob, alt_edge = {"HOME": ("1X", scraped_1x, row["xg_prob_1X"], xg_e_1x),
+                                                        "AWAY": ("X2", scraped_x2, row["xg_prob_X2"], xg_e_x2)}.get(pick, (None, np.nan, 0, -1))
+                if alt_name and pd.notna(alt_odds) and 1.0 < alt_odds <= XG_THRESH["MAX_ODDS"] and alt_prob >= CLF_THRESH["MIN_PROB_DC"] and alt_edge >= CLF_THRESH["MIN_EDGE_DC"]:
+                    alternatives[alt_name] = {"odds": float(alt_odds), "prob": float(alt_prob), "edge": float(alt_edge), "min_edge": CLF_THRESH["MIN_EDGE_DC"]}
                 candidates.append({"Match": match_str, "League": row["div"], "Pick": pick, "Tier": tier, "Odds": odds, "Prob": prob, "Edge": edge, "Verified": is_verified, "Raw_Odds_H": o_h, "Raw_Odds_D": o_d, "Raw_Odds_A": o_a,
-                                   "Min_Edge": min_edge, "Home": row["HomeTeam"], "Away": row["AwayTeam"], "Date": str(row["date"])[:10]})
+                                   "Home": row["HomeTeam"], "Away": row["AwayTeam"], "Min_Edge": min_edge, "Date": str(row["date"])[:10],
+                                   "Context": {"xg_home": float(row["xg_proj_home"]), "xg_away": float(row["xg_proj_away"]), "clf_prob": float(row[clf_key])},
+                                   "Alternatives": alternatives})
         deep_dive_records.append(match_analysis)
 
     save_deep_dive(deep_dive_records)
 
-    ticket = pd.DataFrame(candidates)
-    if ticket.empty: return print("\n🛑 Pipeline Finished. No matches passed the filters today.")
+    if not candidates:
+        # clear today's files so the booker can't book an old ticket
+        save_audit([], OUTPUT_DIR, False)
+        with open(ACCA_JSON_PATH, "w") as f: json.dump([], f)
+        return print("\n🛑 Pipeline Finished. No matches passed the filters today.")
 
-    ticket = ticket.sort_values(by="Edge", ascending=False).drop_duplicates(subset=["Match", "Pick", "Tier"])
+    # the odds file can list a match twice; keep the best-edge copy of each pick so the AI judges it once
+    unique = {}
+    for c in sorted(candidates, key=lambda c: c['Edge'], reverse=True):
+        unique.setdefault((c['Match'], c['Tier'], c['Pick']), c)
+    candidates = list(unique.values())
+
+    # ── AI AUDIT: the ML brings the games, the AI scrutinises them ──
+    audit_ran = USE_AI_AUDIT and llm_available()
+    if audit_ran:
+        reviewed = audit_candidates(candidates, history_df, OUTPUT_DIR, AUDIT_FOCUS)
+        singles = [c for c in reviewed if c["Verdict"] in SINGLE_VERDICTS]
+        acca_source = [c for c in reviewed if c["Verdict"] in ACCA_VERDICTS]
+        print(f"\n🧾 AI passed {len(singles)} of {len(reviewed)} pick(s).")
+    else:
+        print("\n⚠️  AI audit is off: ML picks go through unaudited (the booker will not book them).")
+        reviewed = singles = acca_source = candidates
+    save_audit(reviewed, OUTPUT_DIR, audit_ran)
 
     # ── SINGLES: size stakes from the live ledger (bankroll + recent-ROI "pain penalty") ──
     try:
         ledger = Ledger.load(LEDGER_PATH)
         run_date = pd.Timestamp.now().strftime("%Y-%m-%d")
-        placed, skipped = ledger.plan_and_record(candidates, run_date)
+        placed, skipped = ledger.plan_and_record(singles, run_date)
         ledger.save()
         print("\n💰 SINGLE BET STAKES (one bet per match per tier)")
         for b in placed:
@@ -401,7 +432,7 @@ def run_live_parquet_bot():
         print_summary(ledger)
     except FileNotFoundError as e:
         print(f"\n⚠️  No stakes computed. {e}")
-    acca_legs = [c for c in candidates if c["Verified"] is True and c["Tier"] == "xG" and c["Prob"] >= ACCA_LEG_MIN_PROB and c["Edge"] >= ACCA_LEG_MIN_EDGE and c["Odds"] <= ACCA_LEG_MAX_ODDS]
+    acca_legs = [c for c in acca_source if c["Verified"] is True and c["Tier"] == "xG" and c["Prob"] >= ACCA_LEG_MIN_PROB and c["Edge"] >= ACCA_LEG_MIN_EDGE and c["Odds"] <= ACCA_LEG_MAX_ODDS]
 
     built_accas = []
     if len(acca_legs) >= 2:
@@ -409,7 +440,8 @@ def run_live_parquet_bot():
         for size in ACCA_SIZES:
             if len(acca_legs) < size: continue
             for combo in itertools.combinations(acca_legs, size):
-                if len(set([l["Match"] for l in combo])) < size: continue 
+                if len(set([l["Match"] for l in combo])) < size: continue
+                if sum(l.get("Verdict") == "small bam" for l in combo) > MAX_SMALL_BAM_PER_ACCA: continue 
                 joint_prob, combined_odds = np.prod([l["Prob"] for l in combo]), np.prod([l["Odds"] for l in combo])
                 edge = (joint_prob * combined_odds) - 1.0
                 if edge >= MIN_ACCA_EDGE: built_accas.append({"size": size, "legs": combo, "odds": combined_odds, "prob": joint_prob, "edge": edge})
@@ -424,77 +456,43 @@ def run_live_parquet_bot():
                 top_accas.append(acca)
                 for l in acca["legs"]: leg_usage[l["Match"]] = leg_usage.get(l["Match"], 0) + 1
 
-    # ────────────────────────────────────────────────────────────────────────
-    # 🌟 FIXED: LLM POST-ACCA AUDIT LAYER (WITH CHAIN-OF-THOUGHT)
-    # ────────────────────────────────────────────────────────────────────────
-    if USE_LLM_POST_ACCA_AUDIT and top_accas and llm_available():
-        print("\n🔍 Executing Final LLM Audit on Finalized Accumulator Tickets...")
-        audit_records = []
-        for i, acca in enumerate(top_accas, 1):
-            audit_records.append(f"Ticket {i}: {acca['size']} legs.")
-            for leg in acca["legs"]:
-                audit_records.append(
-                    f"Match: {leg['Match']} | Pick: {leg['Pick']} | Odds for Pick: {leg['Odds']:.2f} | "
-                    f"Model Prob: {leg['Prob']:.2f} | Standard Match Odds (1X2): Home {leg['Raw_Odds_H']:.2f}, "
-                    f"Draw {leg['Raw_Odds_D']:.2f}, Away {leg['Raw_Odds_A']:.2f}"
-                )
-            audit_records.append("---")
-            
-        prompt = (
-            "You are a professional, deep-thinking football analyst and sports betting quant. Review these accumulator tickets generated by a predictive algorithm.\n\n"
-            "CRITICAL DECIMAL ODDS RULE:\n"
-            "- LOWER decimal odds = Higher probability (Market Favorite).\n"
-            "- HIGHER decimal odds = Lower probability (Market Underdog).\n\n"
-            "ALGORITHMIC CONTEXT:\n"
-            "This algorithm is specifically tuned to exploit hidden value using four advanced tactical triggers. You must evaluate if the pick aligns with one of these narratives:\n"
-            "1. STYLE CLASH: Counter-attacking lethality against vulnerable high-possession teams.\n"
-            "2. FORTRESS: Extreme home-field dominance defying overall league position.\n"
-            "3. DESPERATION: Late-season relegation survival urgency overperforming basic stats.\n"
-            "4. EURO HANGOVER: Favorite vulnerability due to midweek European fixture fatigue on short rest.\n\n"
-            "For EACH leg in the ticket, apply this reasoning:\n"
-            "Step 1: Identify the market favorite using the Standard Match Odds.\n"
-            "Step 2: Evaluate the true football context (pedigree, league dynamics, typical home advantage).\n"
-            "Step 3: Evaluate the algorithm's 'Pick'. If it backs a market underdog (e.g., X2 against a favorite), DOES IT MAKE TACTICAL SENSE? Is the home team a false favorite vulnerable to a 'Style Clash'? Is the underdog fighting for 'Desperation' survival? If the tactical narrative justifies the algorithmic edge, mark it 'bam'.\n"
-            "Step 4: Look at previous H2H between both teams while playing away and home in their last 5 matches.\n"
-            "Step 5: If the pick contradicts strong historical H2H trends, or if the algorithm is forcing a tactical narrative that doesn't actually fit the teams, mark it 'risky'. Only flag a pick as 'off' if it is utterly illogical (e.g., backing a severely outclassed relegation team away at a rested title contender).\n\n"
-            "Return ONLY a valid JSON object in this exact structure without markdown formatting:\n"
-            "{\n"
-            '  "ticket_1": {\n'
-            '    "Match Name": {"market_favorite": "Home/Away/None", "status": "bam", "risky", or "off", "remark": "Brief explanation blending odds analysis, the algorithm\'s tactical angles (Fortress/Style Clash/etc.), and real football context."}\n'
-            "  }\n"
-            "}\n\n"
-            "Tickets to audit:\n" + "\n".join(audit_records)
-        )
-        
-        try:
-            llm_audit_results = ask_json(prompt)
-            
-            for i, acca in enumerate(top_accas, 1):
-                ticket_key = f"ticket_{i}"
-                if ticket_key in llm_audit_results:
-                    for leg in acca["legs"]:
-                        match_name = leg["Match"]
-                        if match_name in llm_audit_results[ticket_key]:
-                            leg["llm_audit"] = llm_audit_results[ticket_key][match_name]
-                        else:
-                            leg["llm_audit"] = {"status": "unreviewed", "remark": "Match missing from LLM response"}
-        except Exception as e:
-            print(f"⚠️ LLM Audit failed ({e}). Proceeding without audit remarks.")
-            for acca in top_accas:
-                for leg in acca["legs"]: leg["llm_audit"] = {"status": "error", "remark": str(e)}
-    
+    def _leg(l):
+        return {"league": l["League"], "match": l["Match"], "pick": l["Pick"], "odds": l["Odds"], "prob": l["Prob"],
+                "edge": l["Edge"], "verdict": l.get("Verdict"), "llm_audit": l.get("llm_audit")}
+
     acca_export = []
     for i, acca in enumerate(top_accas, 1):
         print(f"\n🔥 TICKET {i}: {acca['size']}-Leg Acca | Total Odds: {acca['odds']:.2f} | True Edge: {acca['edge']*100:.1f}%")
         for leg in acca["legs"]:
             audit_str = f" | 🤖 LLM: {leg.get('llm_audit', {}).get('status', 'N/A').upper()} - {leg.get('llm_audit', {}).get('remark', '')}" if 'llm_audit' in leg else ""
             print(f"   -> [{leg['League']}] {leg['Match']} ({leg['Pick']}) | Odds: {leg['Odds']:.2f} | True Prob: {leg['Prob']*100:.1f}%{audit_str}")
-        
         acca_export.append({
-            "ticket_num": i, "size": acca["size"], "combined_odds": round(acca["odds"], 3),
+            "ticket_num": i, "kind": "acca", "size": acca["size"], "combined_odds": round(acca["odds"], 3),
             "combined_prob": round(acca["prob"], 4), "combined_edge": round(acca["edge"], 4),
-            "legs": [{"league": l["League"], "match": l["Match"], "pick": l["Pick"], "odds": l["Odds"], "prob": l["Prob"], "edge": l["Edge"], "llm_audit": l.get("llm_audit")} for l in acca["legs"]],
+            "legs": [_leg(l) for l in acca["legs"]],
         })
+
+    # Nothing the ML picked is lost: picks the AI passed but that fit no accumulator, and picks the AI
+    # rejected, are written as extra entries so you can read every verdict. The booker only books legs whose
+    # verdict is bookable, so the "rejected" entry is never booked.
+    if audit_ran:
+        in_acca = {l["Match"] for a in top_accas for l in a["legs"]}
+        def _extra(kind, legs, note):
+            if not legs: return
+            odds, prob = float(np.prod([l["Odds"] for l in legs])), float(np.prod([l["Prob"] for l in legs]))
+            print(f"\n📋 {note}")
+            for l in legs:
+                print(f"   -> [{l['League']}] {l['Match']} ({l['Pick']}) | Odds: {l['Odds']:.2f} | {l.get('llm_audit', {}).get('status', '').upper()} - {l.get('llm_audit', {}).get('remark', '')}")
+            acca_export.append({"ticket_num": len(acca_export) + 1, "kind": kind, "note": note, "size": len(legs),
+                                "combined_odds": round(odds, 3), "combined_prob": round(prob, 4),
+                                "combined_edge": round(prob * odds - 1.0, 4), "legs": [_leg(l) for l in legs]})
+        best = {}
+        for c in sorted((c for c in reviewed if c.get("Verdict") in ACCA_VERDICTS and c["Match"] not in in_acca),
+                        key=lambda c: c["Edge"], reverse=True):
+            best.setdefault(c["Match"], c)
+        _extra("spare", list(best.values()), "AI-PASSED picks that fit no accumulator (spare legs, listed together)")
+        _extra("rejected", [c for c in reviewed if c.get("Verdict") not in ACCA_VERDICTS],
+               "ML picks the AI did NOT pass (never booked)")
     with open(ACCA_JSON_PATH, "w") as f:
         json.dump(acca_export, f, indent=2)
 

@@ -72,7 +72,7 @@ def main():
         for ticket in tickets:
             for leg in ticket.get("legs", []):
                 audit = leg.get("llm_audit") or {}
-                if str(audit.get("status", "")).strip().lower() != "bam":
+                if str(audit.get("status", "")).strip().lower() not in {"banker", "bam", "switch"}:
                     continue
 
                 key = (
